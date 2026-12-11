@@ -1,0 +1,29 @@
+[package]
+name = "lwe-render"
+description = "wgpu rendering core for LWEngine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+lwe-core.workspace = true
+pollster.workspace = true
+thiserror.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+winit.workspace = true
+
+[features]
+default = []
+
+[[example]]
+name = "gradient"
+path = "examples/gradient.rs"
+
+[lints]
+workspace = true

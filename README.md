@@ -10,11 +10,17 @@ Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 ![language](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)
 ![license](https://img.shields.io/badge/license-TBD-lightgrey)
 
-> ## ⚠️ Status proyek: dokumentasi saja
+> ## 🚧 Status: M0 selesai — fondasi berjalan, desktop attach menyusul
 >
-> Belum ada kode yang bisa dijalankan. Repo ini saat ini berisi **PRD, roadmap, dan panduan kontribusi**.
-> Semua perintah `cargo` dan `lwe` di bawah adalah **target desain**, bukan fitur yang sudah tersedia.
-> Milestone pertama (M0 — fondasi workspace) belum dimulai.
+> Workspace Rust sudah bisa di-build dan dijalankan: 7 crate, config TOML, IPC
+> named pipe/Unix socket, CLI, `doctor`, logging, CI, dan demo render wgpu.
+> **Wallpaper belum menempel ke desktop** — backend yang ada masih `headless`.
+> Attach ke `WorkerW` (M1) dan Linux (M4–M5) sedang dalam pengerjaan.
+>
+> Yang bisa dicoba sekarang: `cargo run -p lwe-daemon`, `lwe doctor`,
+> `lwe config show`, dan `cargo run -p lwe-render --example gradient`.
+> Perintah lain di README ini adalah target antarmuka dan ditandai sesuai
+> statusnya.
 
 ---
 
@@ -26,7 +32,7 @@ Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 - [Arsitektur](#arsitektur)
 - [Persyaratan sistem](#persyaratan-sistem)
 - [Build dari source](#build-dari-source)
-- [Penggunaan (target antarmuka)](#penggunaan-target-antarmuka)
+- [Penggunaan](#penggunaan)
 - [Konfigurasi](#konfigurasi)
 - [Roadmap](#roadmap)
 - [Struktur repository](#struktur-repository)
@@ -176,18 +182,24 @@ Prinsip yang dijaga ketat (detail di [`AGENTS.md`](AGENTS.md) §5):
 
 ### Build dari source
 
-- **Rust** stable (versi di-pin lewat `rust-toolchain.toml` saat M0)
-- **Windows:** Visual Studio Build Tools dengan "Desktop development with C++" (linker MSVC), Windows SDK
-- **Linux:** `build-essential`, `pkg-config`, `libvulkan-dev`, plus header Wayland/X11
-- **Video (opsional):** ffmpeg development libraries (`libavcodec`, `libavformat`, `libavutil`, `libswscale`)
+- **Rust** stable (MSRV 1.85, edition 2024). `rust-toolchain.toml` memakai channel
+  `stable` supaya host Windows MSVC maupun GNU sama-sama bisa.
+- **Windows:** disarankan toolchain MSVC + Visual Studio Build Tools
+  ("Desktop development with C++") dan Windows SDK. Alternatif tanpa Visual
+  Studio: toolchain GNU (`rustup default stable-x86_64-pc-windows-gnu`).
+  Catatan: `Cargo.lock` mem-pin `socket2` ke 0.6.3 karena 0.6.6 gagal di-compile
+  pada target `windows-gnu`; jangan bump tanpa menguji ulang jalur GNU.
+- **Linux:** `build-essential`, `pkg-config`, `libvulkan-dev`, `libwayland-dev`,
+  `libxkbcommon-dev` (dua terakhir dibutuhkan untuk contoh `winit`).
+- **Video (opsional, M2):** ffmpeg development libraries (`libavcodec`,
+  `libavformat`, `libavutil`, `libswscale`).
   - Debian/Ubuntu: `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`
-  - Windows: build ffmpeg atau gunakan vcpkg/MSYS2; tanpa ini, build dengan `--no-default-features`
+  - Windows: build ffmpeg atau gunakan vcpkg/MSYS2. Tanpa ini, decode video
+    tidak tersedia; sisa aplikasi tetap berjalan.
 
 ---
 
 ## Build dari source
-
-> Perintah berikut adalah target setelah M0 selesai. Saat ini `Cargo.toml` belum ada.
 
 ```bash
 git clone https://github.com/yuutaa7x/lwengine.git
@@ -196,20 +208,22 @@ cd lwengine
 # build semua crate
 cargo build --workspace
 
-# build tanpa decoder video (tidak butuh ffmpeg)
-cargo build --workspace --no-default-features --features backend-win32
-
-# jalankan daemon
+# jalankan daemon (M0: headless backend, tanpa attach ke desktop)
 cargo run -p lwe-daemon -- --verbose
 
 # di terminal lain: cek status
 cargo run -p lwe-cli -- status --json
 
+# bukti render: window 1280x720 dengan gradient animasi
+cargo run -p lwe-render --example gradient
+
+# benchmark offscreen
+cargo run --release -p lwe-bench -- --frames 300
+
 # quality gates
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-cargo deny check
 ```
 
 Logging:
@@ -224,12 +238,42 @@ RUST_LOG=lwe_core=debug,lwe_render=debug,lwe_platform=trace cargo run -p lwe-dae
 
 ---
 
-## Penggunaan (target antarmuka)
+## Penggunaan
+
+Status tiap perintah pada M0:
+
+| Perintah | Status |
+| --- | --- |
+| `lwe doctor` | ✅ tersedia |
+| `lwe config path \| show \| validate` | ✅ tersedia |
+| `lwe logs --tail N` | ✅ tersedia |
+| `lwe ping`, `status`, `list` | ✅ tersedia (daemon harus berjalan) |
+| `lwe set`, `pause`, `resume`, `reload` | 🚧 M1 |
+| `lwe library add \| scan` | 🚧 M2 |
 
 ```bash
-# lihat monitor yang terdeteksi (ID stabil, bukan index)
-lwe list
+# cek instalasi
+lwe doctor
 
+# inspeksi config (tanpa daemon)
+lwe config path
+lwe config show
+lwe config validate
+
+# daemon: jalankan di terminal terpisah
+lwed --verbose
+
+# monitor yang terdeteksi (M0 masih headless)
+lwe list
+lwe status --json
+
+# log
+lwe logs --tail 50
+```
+
+Target antarmuka setelah M1/M2:
+
+```bash
 # pasang wallpaper ke satu monitor
 lwe set "DEL41A2:0x0A1B" "video:aurora.mp4"
 
@@ -244,12 +288,6 @@ lwe library scan
 lwe pause --reason manual
 lwe resume
 lwe reload
-
-# diagnosa: GPU, compositor, permission, ffmpeg, status attach
-lwe doctor
-
-# lihat log terakhir
-lwe logs --tail 50
 ```
 
 Semua subcommand mendukung `--json` (P1) untuk scripting dan otomasi.
@@ -299,8 +337,8 @@ Ringkasan; detail exit criteria per milestone di [`docs/ROADMAP.md`](docs/ROADMA
 
 | Milestone | Fokus | Durasi | Status |
 | --- | --- | --- | --- |
-| **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | 2 minggu | Belum mulai |
-| **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | 3 minggu | Belum mulai |
+| **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | 2 minggu | ✅ Selesai |
+| **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | 3 minggu | 🚧 Berikutnya |
 | **M2** | Media pipeline: video, HW decode, frame pacing, library watcher | 3 minggu | Belum mulai |
 | **M3** | Windows beta: power rules, autostart, installer, tray | 2 minggu | Belum mulai |
 | **M4** | Linux X11: desktop window, EWMH, `.deb` + AppImage | 2 minggu | Belum mulai |
@@ -313,12 +351,13 @@ Total ±18 minggu kerja (≈5 bulan kalender dengan buffer untuk 1–2 engineer)
 
 ## Struktur repository
 
-Target akhir v1.0 — saat ini baru `docs/`, `AGENTS.md`, dan `README.md` yang ada.
+Workspace sudah ada; backend `win32`, `x11`, dan `wayland` menyusul di M1/M4/M5.
 
 ```
 lwengine/
 ├─ Cargo.toml                 # workspace root, lints & profile bersama
-├─ rust-toolchain.toml        # toolchain stable yang di-pin
+├─ Cargo.lock                 # dikomit (repo berisi binary)
+├─ rust-toolchain.toml        # channel stable + rustfmt/clippy
 ├─ AGENTS.md                  # aturan kerja untuk agent & kontributor
 ├─ docs/
 │  ├─ PRD.md                  # requirement + acceptance criteria (FR-*, NFR-*)
@@ -327,10 +366,10 @@ lwengine/
 │  ├─ benchmarks.md           # hasil benchmark per hardware
 │  └─ manual-qa.md            # checklist QA yang tidak bisa di-CI
 ├─ crates/
-│  ├─ lwe-core/               # config, state machine, policy, tipe IPC
-│  ├─ lwe-platform/           # trait DisplayBackend + win32/x11/wayland
-│  ├─ lwe-render/             # wgpu: device, surface, pipeline, fit math
-│  ├─ lwe-media/              # image & video decode, frame ring, pacing
+│  ├─ lwe-core/               # config, monitor ID, policy, IPC, logging, paths
+│  ├─ lwe-platform/           # trait DisplayBackend + backend headless
+│  ├─ lwe-render/             # wgpu device, gradient pipeline, fit math, offscreen
+│  ├─ lwe-media/              # kontrak FrameSource (decode di M2)
 │  ├─ lwe-daemon/             # binary `lwed`
 │  ├─ lwe-cli/                # binary `lwe`
 │  └─ lwe-bench/              # harness benchmark

@@ -1,0 +1,21 @@
+[package]
+name = "lwe-media"
+description = "Frame sources and media decoding for LWEngine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[features]
+default = []
+# Video decoding via system ffmpeg libraries (M2). Kept optional so the
+# workspace builds on machines without ffmpeg headers.
+video-ffmpeg = []
+
+[lints]
+workspace = true

@@ -1,0 +1,441 @@
+//! Configuration model and TOML loading.
+//!
+//! Rules (see `AGENTS.md`, INV-4):
+//! - Unknown *fields* are tolerated so that newer configs do not break older
+//!   builds.
+//! - Unknown *values* fail with an error naming the offending config path.
+//! - `Config::default()` is always valid.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::de::Visitor;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// How a wallpaper is scaled to a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// Fill the screen, cropping overflow (default).
+    #[default]
+    Cover,
+    /// Fit entirely on screen, letterboxing if needed.
+    Contain,
+    /// Ignore aspect ratio.
+    Stretch,
+    /// Native size, centered.
+    Center,
+}
+
+impl Fit {
+    /// Stable lowercase name used in config and CLI output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cover => "cover",
+            Self::Contain => "contain",
+            Self::Stretch => "stretch",
+            Self::Center => "center",
+        }
+    }
+}
+
+impl fmt::Display for Fit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Kind of content a wallpaper spec refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperSource {
+    Image,
+    Video,
+    Shader,
+}
+
+impl WallpaperSource {
+    /// Prefix used in config and on the CLI, e.g. `video:aurora.mp4`.
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Shader => "shader",
+        }
+    }
+}
+
+/// A wallpaper reference such as `image:fallback.jpg` or `shader:plasma.wgsl`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperSpec {
+    source: WallpaperSource,
+    locator: String,
+}
+
+impl WallpaperSpec {
+    /// Build a spec, rejecting an empty locator.
+    pub fn new(source: WallpaperSource, locator: impl Into<String>) -> Result<Self, ConfigError> {
+        let locator = locator.into();
+        let trimmed = locator.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::InvalidWallpaperSpec {
+                value: format!("{}:", source.prefix()),
+                reason: "locator must not be empty".to_owned(),
+            });
+        }
+        Ok(Self {
+            source,
+            locator: trimmed.to_owned(),
+        })
+    }
+
+    pub const fn source(&self) -> WallpaperSource {
+        self.source
+    }
+
+    pub fn locator(&self) -> &str {
+        &self.locator
+    }
+}
+
+impl FromStr for WallpaperSpec {
+    type Err = ConfigError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (prefix, locator) =
+            value
+                .split_once(':')
+                .ok_or_else(|| ConfigError::InvalidWallpaperSpec {
+                    value: value.to_owned(),
+                    reason: "expected `source:locator` (e.g. `video:aurora.mp4`)".to_owned(),
+                })?;
+        let source = match prefix.trim() {
+            "image" => WallpaperSource::Image,
+            "video" => WallpaperSource::Video,
+            "shader" => WallpaperSource::Shader,
+            other => {
+                return Err(ConfigError::InvalidWallpaperSpec {
+                    value: value.to_owned(),
+                    reason: format!(
+                        "unknown source `{other}`; expected `image`, `video`, or `shader`"
+                    ),
+                });
+            }
+        };
+        Self::new(source, locator)
+    }
+}
+
+impl fmt::Display for WallpaperSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.source.prefix(), self.locator)
+    }
+}
+
+impl Serialize for WallpaperSpec {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for WallpaperSpec {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SpecVisitor;
+
+        impl Visitor<'_> for SpecVisitor {
+            type Value = WallpaperSpec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a wallpaper spec like `video:aurora.mp4`")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                WallpaperSpec::from_str(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(SpecVisitor)
+    }
+}
+
+/// Global settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// Upper bound for the render loop, in frames per second (1..=240).
+    pub fps_cap: u32,
+    /// Pause rendering while an application is fullscreen.
+    pub pause_on_fullscreen: bool,
+    /// Pause rendering when on battery and charge percent is below this value.
+    /// `0` disables the rule.
+    pub pause_on_battery_below: u8,
+    /// Folders scanned for wallpapers.
+    pub library: Vec<PathBuf>,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            fps_cap: 60,
+            pause_on_fullscreen: true,
+            pause_on_battery_below: 20,
+            library: Vec::new(),
+        }
+    }
+}
+
+/// Per-monitor overrides. Every field is optional so `[default]` can be sparse.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub wallpaper: Option<WallpaperSpec>,
+    pub fit: Option<Fit>,
+}
+
+/// Root configuration document.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub general: General,
+    /// Keyed by stable monitor ID (see [`crate::monitor::MonitorId`]).
+    #[serde(rename = "monitor")]
+    pub monitors: BTreeMap<String, MonitorConfig>,
+    /// Fallback assignment for monitors without an explicit entry.
+    pub default: Option<MonitorConfig>,
+}
+
+impl Config {
+    /// Load and validate a config file.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let config: Self = toml::from_str(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Load a config file, falling back to defaults when it does not exist.
+    pub fn load_or_default(path: &Path) -> Result<Self, ConfigError> {
+        match Self::load(path) {
+            Err(ConfigError::Read { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(Self::default())
+            }
+            other => other,
+        }
+    }
+
+    /// Check value ranges and structural invariants.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=240).contains(&self.general.fps_cap) {
+            return Err(ConfigError::Invalid {
+                field: "general.fps_cap".to_owned(),
+                reason: format!("must be between 1 and 240, got {}", self.general.fps_cap),
+            });
+        }
+        if self.general.pause_on_battery_below > 100 {
+            return Err(ConfigError::Invalid {
+                field: "general.pause_on_battery_below".to_owned(),
+                reason: format!(
+                    "must be between 0 and 100, got {}",
+                    self.general.pause_on_battery_below
+                ),
+            });
+        }
+        for (index, path) in self.general.library.iter().enumerate() {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError::Invalid {
+                    field: format!("general.library[{index}]"),
+                    reason: "library path must not be empty".to_owned(),
+                });
+            }
+        }
+        for (id, monitor) in &self.monitors {
+            if id.trim().is_empty() {
+                return Err(ConfigError::Invalid {
+                    field: "monitor".to_owned(),
+                    reason: "monitor IDs must not be empty".to_owned(),
+                });
+            }
+            if let Some(spec) = &monitor.wallpaper {
+                spec.validate_for(&format!("monitor.\"{id}\".wallpaper"))?;
+            }
+        }
+        if let Some(spec) = self.default.as_ref().and_then(|m| m.wallpaper.as_ref()) {
+            spec.validate_for("default.wallpaper")?;
+        }
+        Ok(())
+    }
+
+    /// Render the config back to TOML (used by `lwe config show`).
+    pub fn to_toml(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+impl WallpaperSpec {
+    fn validate_for(&self, field: &str) -> Result<(), ConfigError> {
+        if self.locator.trim().is_empty() {
+            return Err(ConfigError::Invalid {
+                field: field.to_owned(),
+                reason: "wallpaper locator must not be empty".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Errors produced while loading or validating configuration.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("failed to read config at {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse config: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("failed to serialize config: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("invalid config value at `{field}`: {reason}")]
+    Invalid { field: String, reason: String },
+    #[error("invalid wallpaper spec `{value}`: {reason}")]
+    InvalidWallpaperSpec { value: String, reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+[general]
+fps_cap = 30
+pause_on_fullscreen = false
+pause_on_battery_below = 15
+library = ["C:/Wallpapers"]
+
+[monitor."DEL41A2:0x0A1B"]
+wallpaper = "video:aurora.mp4"
+fit = "cover"
+
+[default]
+wallpaper = "image:fallback.jpg"
+"#;
+
+    #[test]
+    fn parses_sample_config() {
+        let config: Config = toml::from_str(SAMPLE).expect("sample must parse");
+        config.validate().expect("sample must be valid");
+        assert_eq!(config.general.fps_cap, 30);
+        assert_eq!(config.monitors.len(), 1);
+        let monitor = &config.monitors["DEL41A2:0x0A1B"];
+        assert_eq!(monitor.fit, Some(Fit::Cover));
+        assert_eq!(
+            monitor.wallpaper.as_ref().map(WallpaperSpec::source),
+            Some(WallpaperSource::Video)
+        );
+        assert_eq!(
+            config
+                .default
+                .as_ref()
+                .and_then(|d| d.wallpaper.as_ref())
+                .map(ToString::to_string),
+            Some("image:fallback.jpg".to_owned())
+        );
+    }
+
+    #[test]
+    fn defaults_are_valid() {
+        Config::default()
+            .validate()
+            .expect("default config must be valid");
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let config: Config = toml::from_str("[general]\nfps_cap = 45\n").expect("must parse");
+        assert_eq!(config.general.fps_cap, 45);
+        assert!(config.general.pause_on_fullscreen);
+        assert_eq!(config.general.pause_on_battery_below, 20);
+    }
+
+    #[test]
+    fn unknown_fields_are_tolerated() {
+        let config: Config = toml::from_str(
+            r#"
+[general]
+fps_cap = 60
+future_option = true
+
+[monitor."X:0x1"]
+wallpaper = "image:a.png"
+unknown = "ignored"
+"#,
+        )
+        .expect("unknown fields must not break parsing");
+        assert_eq!(config.monitors.len(), 1);
+    }
+
+    #[test]
+    fn unknown_wallpaper_source_is_rejected() {
+        let error = toml::from_str::<Config>(
+            r#"
+[default]
+wallpaper = "hologram:x.bin"
+"#,
+        )
+        .expect_err("unknown source must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("unknown source `hologram`"),
+            "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn zero_fps_is_invalid() {
+        let config: Config = toml::from_str("[general]\nfps_cap = 0\n").expect("must parse");
+        let error = config.validate().expect_err("fps_cap 0 must be rejected");
+        assert!(error.to_string().contains("general.fps_cap"));
+    }
+
+    #[test]
+    fn battery_threshold_above_100_is_invalid() {
+        let config: Config =
+            toml::from_str("[general]\npause_on_battery_below = 150\n").expect("must parse");
+        let error = config.validate().expect_err("150 must be rejected");
+        assert!(error.to_string().contains("pause_on_battery_below"));
+    }
+
+    #[test]
+    fn wallpaper_spec_roundtrips() {
+        let spec = WallpaperSpec::from_str("shader:plasma.wgsl").expect("valid spec");
+        assert_eq!(spec.to_string(), "shader:plasma.wgsl");
+        assert_eq!(spec.source(), WallpaperSource::Shader);
+        assert_eq!(spec.locator(), "plasma.wgsl");
+    }
+
+    #[test]
+    fn wallpaper_spec_requires_locator() {
+        assert!(WallpaperSpec::from_str("video:").is_err());
+        assert!(WallpaperSpec::from_str("image:   ").is_err());
+    }
+
+    #[test]
+    fn wallpaper_spec_requires_prefix() {
+        assert!(WallpaperSpec::from_str("aurora.mp4").is_err());
+    }
+
+    #[test]
+    fn serialization_is_stable() {
+        let config: Config = toml::from_str(SAMPLE).expect("must parse");
+        let rendered = config.to_toml().expect("must serialize");
+        let reparsed: Config = toml::from_str(&rendered).expect("must roundtrip");
+        assert_eq!(config, reparsed);
+    }
+}

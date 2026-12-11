@@ -14,7 +14,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M0 — Fondasi Workspace (2 minggu)
+## M0 — Fondasi Workspace (2 minggu) — ✅ selesai
 
 **Goal:** kerangka proyek yang bisa dibangun, diuji, dan di-lint di tiga target, dengan satu dummy backend yang merender warna solid.
 

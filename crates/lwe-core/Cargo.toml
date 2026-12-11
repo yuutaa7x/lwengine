@@ -1,0 +1,28 @@
+[package]
+name = "lwe-core"
+description = "OS-agnostic domain types, configuration, and policy for LWEngine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+default = []
+# Local IPC transport (named pipe / Unix socket). Enables the tokio dependency.
+ipc = ["dep:tokio"]
+
+[lints]
+workspace = true

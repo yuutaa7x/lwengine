@@ -10,7 +10,20 @@ Read order: this file → `docs/PRD.md` (requirements, IDs) → `docs/ROADMAP.md
 
 A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Two binaries: `lwed` (daemon, owns displays and render loop) and `lwe` (CLI client, talks over local IPC). A GUI is planned, not present.
 
-**Current state: documentation only.** No Cargo workspace exists yet. Milestone M0 (see roadmap) is the first implementation task. Do not pretend files exist; verify before editing.
+**Current state: M0 complete.** The workspace builds and runs: config, logging,
+path resolution, IPC (named pipe / Unix socket), CLI, `doctor`, headless
+platform backend, and an offscreen/windowed wgpu gradient. There is **no desktop
+attachment yet** — the only backend is `headless`. M1 adds the Windows
+`WorkerW` backend and the render loop. Verify files before editing; do not
+assume features described in the PRD already exist.
+
+Known M0 gaps (do not report these as new bugs):
+
+- `lwed` never creates a window or renders a wallpaper; it enumerates the
+  headless monitor and serves IPC.
+- `lwe set`, `pause`, `resume`, `reload`, and `library` are not implemented.
+- `lwe list` shows only the headless monitor.
+- No autostart, tray, installer, or updater yet.
 
 **Language conventions**
 
@@ -71,7 +84,7 @@ lwe-daemon ──► lwe-core ──► (traits only)
 - `lwe-core` depends on **no** platform, GPU, or codec crate. It defines traits and data.
 - `lwe-platform` may depend on `lwe-core` (for traits/types), never on `lwe-render` or `lwe-media`.
 - `lwe-render` takes raw surface handles; it must not import `windows`/`x11rb`/`wayland-client` types.
-- Feature flags: `backend-win32`, `backend-x11`, `backend-wayland`, `backend-headless`, `video-ffmpeg`. Default features must build on Windows **and** Linux.
+- Feature flags: `backend-headless` exists today (default). `backend-win32`, `backend-x11`, `backend-wayland`, and `video-ffmpeg` are added together with their implementations (M1/M4/M5/M2) — do not declare empty flags. Default features must build on Windows **and** Linux.
 
 ---
 
@@ -93,11 +106,23 @@ RUST_LOG=lwe_core=debug,lwe_render=debug cargo run -p lwe-daemon
 cargo check -p lwe-platform --target x86_64-pc-windows-msvc
 cargo check -p lwe-platform --target x86_64-unknown-linux-gnu
 
-# quality gates
-cargo deny check            # licenses, advisories, duplicates
+# quality gates (cargo-deny config does not exist yet; add it before enforcing)
+cargo deny check
 ```
 
-CI must run on Windows and Linux. GPU-dependent tests must be skippable via `LWE_SKIP_GPU_TESTS=1` and must have a software fallback (lavapipe/Vulkan) where feasible.
+CI runs on Windows and Linux (`.github/workflows/ci.yml`): format, clippy with
+`-D warnings`, tests, and build. GPU-dependent tests must be skippable via
+`LWE_SKIP_GPU_TESTS=1` and must have a software fallback (lavapipe/Vulkan) where
+feasible.
+
+**Toolchain notes**
+
+- `rust-toolchain.toml` pins the `stable` channel plus `rustfmt`/`clippy`.
+  MSRV is declared in `Cargo.toml` (`rust-version = "1.85"`), edition 2024.
+- Windows MSVC (VS Build Tools) is the primary path. `windows-gnu` also works,
+  but `Cargo.lock` pins `socket2` to `0.6.3` because `0.6.6` does not compile for
+  `windows-gnu`. Do not bump that pin without testing the GNU host.
+- `wgpu` is pinned to 24.x on purpose (see ADR-0001). Upgrading is its own PR.
 
 ---
 
@@ -106,7 +131,7 @@ CI must run on Windows and Linux. GPU-dependent tests must be skippable via `LWE
 Treat these as hard constraints; violating one is a bug even if tests pass.
 
 - **INV-1 — `unsafe` is quarantined.** Only `lwe-platform` (and, if unavoidable, a small `lwe-render::surface` module) may use `unsafe`. Every other crate starts with `#![forbid(unsafe_code)]`. Every `unsafe` block needs a `// SAFETY:` comment stating the invariant relied upon.
-- **INV-2 — Core is OS-agnostic.** No `cfg(windows)` / `cfg(unix)` in `lwe-core`. Platform differences surface as trait methods or capability flags.
+- **INV-2 — Core is OS-agnostic.** No `cfg(windows)` / `cfg(unix)` in `lwe-core` **except** in the two OS shims: `paths` (directory conventions) and `ipc::transport` (named pipe vs Unix socket). Platform differences elsewhere surface as trait methods or capability flags.
 - **INV-3 — One surface per monitor.** Backends create and own surfaces; renderer borrows them. No global render state, no shared GL context assumptions.
 - **INV-4 — Config is the single source of truth.** Runtime state (paused, active wallpaper) lives in memory and is not persisted unless the user explicitly asks. Unknown config fields must not fail parsing (forward compatibility); unknown *values* fail with actionable errors.
 - **INV-5 — No blocking work on the render thread.** Decode, filesystem, and IPC work happen on workers; frames cross a bounded channel with drop-oldest semantics. Never block the present loop.

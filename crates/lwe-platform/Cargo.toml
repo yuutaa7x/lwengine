@@ -1,0 +1,22 @@
+[package]
+name = "lwe-platform"
+description = "Platform backends and the DisplayBackend contract for LWEngine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+lwe-core.workspace = true
+thiserror.workspace = true
+
+[features]
+default = ["backend-headless"]
+# In-memory backend used by tests and benchmarks. No OS window is created.
+backend-headless = []
+# Real backends land with their milestones (M1: win32, M4: x11, M5: wayland).
+
+[lints]
+workspace = true

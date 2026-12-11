@@ -1,0 +1,37 @@
+# Changelog
+
+All notable changes to LWEngine are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project aims
+for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
+1.0 may break between minor releases.
+
+## [Unreleased]
+
+### Added
+
+- Windows desktop attachment (M1): the `win32` backend parents a child window to
+  the `WorkerW` behind `SHELLDLL_DefView`, so the wallpaper renders behind the
+  desktop icons without appearing in Alt+Tab or the taskbar.
+- Still-image wallpapers (PNG, JPEG, WebP) with `cover`/`contain`/`stretch` fit
+  modes, and single-pass WGSL shader wallpapers with file hot-reload.
+- `lwe set`, `lwe pause`, `lwe resume`, and `lwe reload` commands, plus
+  `lwe status --json` reporting attached monitors.
+- Shell watchdog: an `explorer.exe` restart is detected within ~0.5 s and
+  surfaces are rebuilt automatically.
+- ADR-0004 documents the Win32 attachment design, including its deviations.
+
+### Fixed
+
+- The renderer rebinds to an adapter that can present to the wallpaper window
+  when the first adapter (Vulkan) cannot, then re-uploads cached content.
+- A destroyed wallpaper window no longer panics the render thread; surfaces are
+  checked for liveness and skipped until the daemon rebuilds them.
+- A failed attach after a shell restart is retried with exponential backoff
+  (250 ms to 2 s) instead of waiting for a display event.
+
+### Known gaps
+
+- AVIF images are not decoded yet.
+- Video wallpapers and the media worker pipeline are M2.
+- Multi-monitor and mixed-DPI setups are untested.
+- Linux (x11, wayland) still uses the headless backend.

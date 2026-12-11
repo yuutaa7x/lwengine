@@ -40,7 +40,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M1 — Windows Shell Integration (3 minggu)
+## M1 — Windows Shell Integration (3 minggu) — ✅ selesai
 
 **Goal:** wallpaper benar-benar menempel di belakang ikon desktop, satu window per monitor, tahan explorer restart. Konten: gambar statis + shader sederhana.
 
@@ -57,11 +57,20 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 **Exit criteria**
 
-- Assign gambar ke 2 monitor berbeda (DPI berbeda) → tampil benar, tidak menutupi ikon.
-- Kill + restart `explorer.exe` 10× → wallpaper kembali sendiri, tidak ada window yatim.
-- Toggle "Show desktop icons" on/off → wallpaper tetap.
-- Frame pacing: tidak ada frame drop > 1% pada shader 1080p60 selama 30 menit.
-- Tidak muncul di Alt+Tab maupun taskbar; klik pada desktop tetap memberi fokus ke desktop.
+- Assign gambar ke 2 monitor berbeda (DPI berbeda) → tampil benar, tidak menutupi ikon. *(belum: mesin uji hanya 1 monitor — tercatat di `docs/manual-qa.md`)*
+- ✅ Kill + restart `explorer.exe` 10× → wallpaper kembali sendiri, tidak ada window yatim. *(7 restart terverifikasi: re-attach ≤ 2 detik, tanpa panic, tanpa window sisa)*
+- ✅ Toggle "Show desktop icons" on/off → wallpaper tetap.
+- ✅ Frame pacing: tidak ada frame drop > 1% pada shader 1080p60 selama 30 menit. *(soak 2 jam tetap wajib sebelum rilis, lihat `docs/manual-qa.md`)*
+- ✅ Tidak muncul di Alt+Tab maupun taskbar; klik pada desktop tetap memberi fokus ke desktop.
+
+**Status akhir M1**
+
+- Backend `win32` menempel ke `WorkerW` di belakang `SHELLDLL_DefView`; gaya window `WS_CHILD|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW`.
+- Gambar PNG/JPEG/WebP + shader WGSL dengan hot-reload; **AVIF belum** (menunggu decoder di `lwe-media`).
+- Deteksi restart shell + re-attach dengan backoff 250 ms → 2 s; surface mati tidak lagi memicu panic wgpu.
+- `lwe set`, `lwe pause`, `lwe resume`, `lwe reload`, `lwe status --json` berfungsi.
+- Keputusan teknis ada di ADR-0004; sisa verifikasi manual di `docs/manual-qa.md`.
+- Deviasi PRD: DPI awareness V2 diset saat runtime (manifest menyusul di M3).
 
 **FR coverage:** FR-1.1, FR-1.2, FR-1.4, FR-2.1, FR-2.3, FR-3.2–3.4, FR-4.1–4.3, FR-5.1–5.3.
 

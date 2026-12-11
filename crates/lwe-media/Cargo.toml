@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+image.workspace = true
 thiserror.workspace = true
 
 [features]

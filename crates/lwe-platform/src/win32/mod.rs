@@ -1,0 +1,794 @@
+//! Win32 desktop backend (M1).
+//!
+//! Wallpapers are ordinary child windows of the desktop's `WorkerW` host, the
+//! same trick most wallpaper engines use: the shell keeps our window behind the
+//! icon layer, the window never activates, and it is invisible to Alt+Tab and
+//! the taskbar (`WS_EX_TOOLWINDOW`).
+//!
+//! Thread affinity: windows are created on, and must be pumped by, the thread
+//! that owns this backend. The daemon owns the backend on its render thread and
+//! never moves it after a window exists (see [`Win32Backend`]'s `Send` impl).
+//!
+//! `WorkerW` is recreated by Explorer on resolution changes, shell restarts, and
+//! when the user toggles desktop icons. [`Win32Backend::poll_events`] therefore
+//! checks the parent chain periodically and reports [`DisplayEvent::ShellRestarted`]
+//! so the daemon can rebuild surfaces instead of leaking dead ones.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fmt;
+use std::num::NonZeroIsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use lwe_core::native::NativeWindow;
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HBRUSH, HDC,
+    HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
+    FindWindowW, GetClassNameW, GetClientRect, GetParent, GetWindowRect, IsWindow, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow, TranslateMessage,
+    WM_DISPLAYCHANGE, WM_ERASEBKGND, WNDCLASS_STYLES, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_VISIBLE,
+};
+use windows::core::{BOOL, PCWSTR};
+
+use super::{
+    BackendCapabilities, DisplayBackend, DisplayEvent, MonitorId, MonitorInfo, PlatformError,
+    SurfaceHandle,
+};
+
+/// Broadcast message that asks Explorer to re-parent `SHELLDLL_DefView` and
+/// spawn the `WorkerW` that sits behind desktop icons. Undocumented, but stable
+/// since Windows 8 and used by every wallpaper engine.
+const SPAWN_WORKERW_MESSAGE: u32 = 0x052C;
+
+/// Our window class. Registered once per process.
+const WALLPAPER_CLASS: &str = "LWEngineWallpaper";
+
+/// How often the parent chain is verified. Explorer restarts are rare; 500 ms
+/// still re-attaches well inside the 2 s M1 budget.
+const SHELL_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Set by the window procedure when Windows reports a display change.
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// A wallpaper window parented to the desktop shell.
+pub struct Win32Window {
+    hwnd: HWND,
+    monitor: MonitorId,
+}
+
+impl fmt::Debug for Win32Window {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Win32Window")
+            .field("hwnd", &format_args!("{:?}", self.hwnd))
+            .field("monitor", &self.monitor)
+            .finish()
+    }
+}
+
+// SAFETY: `HWND` is a raw pointer wrapper, so the automatic impls are absent.
+// The handle is owned by `Win32Backend` and only used from the thread that
+// created it. The renderer receives the handle through `raw-window-handle`,
+// which copies the value, and the daemon keeps backend and renderer on the same
+// render thread.
+unsafe impl Send for Win32Window {}
+// SAFETY: see the `Send` impl; no interior mutation happens through shared refs.
+unsafe impl Sync for Win32Window {}
+
+impl Win32Window {
+    /// Raw window handle, for tests and diagnostics inside this crate.
+    pub const fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl HasWindowHandle for Win32Window {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.hwnd.0 as isize).ok_or(HandleError::Unavailable)?;
+        let handle = Win32WindowHandle::new(hwnd);
+        // SAFETY: the window is owned by the backend for at least as long as
+        // this borrow; destroying it requires `&mut Win32Backend`.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
+}
+
+impl HasDisplayHandle for Win32Window {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        // SAFETY: the Win32 display handle borrows no data.
+        Ok(unsafe {
+            DisplayHandle::borrow_raw(RawDisplayHandle::Windows(WindowsDisplayHandle::new()))
+        })
+    }
+}
+
+impl NativeWindow for Win32Window {
+    fn size(&self) -> (u32, u32) {
+        let mut rect = RECT::default();
+        // SAFETY: `self.hwnd` is a live window owned by the backend.
+        if unsafe { GetClientRect(self.hwnd, &mut rect) }.is_ok()
+            && rect.right > 0
+            && rect.bottom > 0
+        {
+            return (rect.right as u32, rect.bottom as u32);
+        }
+        (1, 1)
+    }
+
+    fn monitor(&self) -> &MonitorId {
+        &self.monitor
+    }
+
+    fn is_alive(&self) -> bool {
+        // SAFETY: `IsWindow` only reads the handle table; a destroyed window
+        // returns FALSE instead of dereferencing anything.
+        unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+    }
+}
+
+/// Win32 desktop backend.
+#[derive(Debug)]
+pub struct Win32Backend {
+    monitors: Vec<MonitorInfo>,
+    rects: HashMap<MonitorId, RECT>,
+    surfaces: HashMap<SurfaceHandle, Arc<Win32Window>>,
+    next_surface: u64,
+    class_registered: bool,
+    last_shell_probe: Instant,
+    shell_probe_paused_until: Option<Instant>,
+}
+
+// SAFETY: the backend owns thread-affine `HWND`s. The daemon constructs it on
+// the render thread and never moves it afterwards; the impl exists because
+// `DisplayBackend` is `Send` so it can be boxed. Moving a populated backend to
+// another thread would be a bug, not an allowed pattern.
+unsafe impl Send for Win32Backend {}
+
+impl Win32Backend {
+    /// Enable per-monitor DPI awareness and enumerate the current monitors.
+    pub fn new() -> Result<Self, PlatformError> {
+        enable_dpi_awareness();
+        let (monitors, rects) = enumerate_monitors()?;
+        Ok(Self {
+            monitors,
+            rects,
+            surfaces: HashMap::new(),
+            next_surface: 1,
+            class_registered: false,
+            last_shell_probe: Instant::now(),
+            shell_probe_paused_until: None,
+        })
+    }
+
+    fn register_class(&mut self) -> Result<(), PlatformError> {
+        if self.class_registered {
+            return Ok(());
+        }
+        let class = wide(WALLPAPER_CLASS);
+        let instance = module_handle();
+        let wndclass = WNDCLASSW {
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: Default::default(),
+            hCursor: Default::default(),
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR::from_raw(class.as_ptr()),
+        };
+        // SAFETY: `wndclass` points to a live, correctly laid out struct.
+        let atom = unsafe { RegisterClassW(&wndclass) };
+        if atom == 0 {
+            let error = windows::core::Error::from_win32();
+            // Another backend in this process already registered the class.
+            const ERROR_CLASS_ALREADY_EXISTS: i32 = 1410;
+            if error.code().0 & 0xFFFF != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(PlatformError::Other(format!(
+                    "registering the wallpaper window class: {error}"
+                )));
+            }
+        }
+        self.class_registered = true;
+        Ok(())
+    }
+
+    /// Re-enumerate monitors and diff against the cached list.
+    fn refresh_monitors(&mut self) -> Result<Vec<DisplayEvent>, PlatformError> {
+        let (monitors, rects) = enumerate_monitors()?;
+        let previous: HashMap<MonitorId, MonitorInfo> = self
+            .monitors
+            .iter()
+            .cloned()
+            .map(|monitor| (monitor.id.clone(), monitor))
+            .collect();
+        let mut events = Vec::new();
+        let mut seen = Vec::with_capacity(monitors.len());
+
+        for monitor in &monitors {
+            seen.push(monitor.id.clone());
+            match previous.get(&monitor.id) {
+                None => events.push(DisplayEvent::MonitorAdded(monitor.clone())),
+                Some(old) if old != monitor => {
+                    events.push(DisplayEvent::MonitorChanged(monitor.clone()));
+                    if let Some(rect) = rects.get(&monitor.id) {
+                        self.reposition(monitor, *rect);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for old in &self.monitors {
+            if !seen.contains(&old.id) {
+                events.push(DisplayEvent::MonitorRemoved(old.id.clone()));
+            }
+        }
+
+        self.monitors = monitors;
+        self.rects = rects;
+        Ok(events)
+    }
+
+    /// Move an existing window to cover `monitor`.
+    fn reposition(&mut self, monitor: &MonitorInfo, rect: RECT) {
+        let Some(window) = self.surfaces.get(&surface_for(&self.surfaces, &monitor.id)) else {
+            return;
+        };
+        let parent = unsafe { GetParent(window.hwnd) }.unwrap_or_default();
+        place_window(window.hwnd, parent, rect);
+    }
+
+    /// True when any wallpaper window lost its `WorkerW` parent.
+    fn shell_lost(&self) -> bool {
+        if self.surfaces.is_empty() {
+            return false;
+        }
+        self.surfaces
+            .values()
+            .any(|window| match parent_class(window.hwnd) {
+                Some(class) => !is_shell_host(&class),
+                None => true,
+            })
+    }
+}
+
+impl DisplayBackend for Win32Backend {
+    fn name(&self) -> &'static str {
+        "win32"
+    }
+
+    fn monitors(&self) -> Result<Vec<MonitorInfo>, PlatformError> {
+        Ok(self.monitors.clone())
+    }
+
+    fn create_surface(&mut self, monitor: &MonitorId) -> Result<SurfaceHandle, PlatformError> {
+        let info = self
+            .monitors
+            .iter()
+            .find(|known| &known.id == monitor)
+            .cloned()
+            .ok_or_else(|| PlatformError::UnknownMonitor(monitor.clone()))?;
+        let rect = *self
+            .rects
+            .get(monitor)
+            .ok_or_else(|| PlatformError::UnknownMonitor(monitor.clone()))?;
+
+        self.register_class()?;
+        let parent = find_workerw().ok_or_else(|| {
+            PlatformError::Other(
+                "desktop shell not ready: neither WorkerW nor Progman was found".to_owned(),
+            )
+        })?;
+
+        let class = wide(WALLPAPER_CLASS);
+        let title = wide(&format!("LWEngine - {}", info.name));
+        let style = WS_CHILD | WS_VISIBLE;
+        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+
+        // SAFETY: class/title buffers live for the call; the parent window is
+        // owned by Explorer.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                ex_style,
+                PCWSTR::from_raw(class.as_ptr()),
+                PCWSTR::from_raw(title.as_ptr()),
+                style,
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                Some(parent),
+                None,
+                Some(module_handle()),
+                None,
+            )
+        }
+        .map_err(|error| PlatformError::Other(format!("creating a wallpaper window: {error}")))?;
+
+        // SAFETY: `hwnd` is the window just created above.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SetParent(hwnd, Some(parent));
+        }
+        place_window(hwnd, parent, rect);
+
+        let handle = SurfaceHandle(self.next_surface);
+        self.next_surface += 1;
+        self.surfaces.insert(
+            handle,
+            Arc::new(Win32Window {
+                hwnd,
+                monitor: monitor.clone(),
+            }),
+        );
+        self.shell_probe_paused_until = None;
+        tracing::debug!(monitor = %monitor, ?hwnd, "attached wallpaper window to the desktop shell");
+        Ok(handle)
+    }
+
+    fn destroy_surface(&mut self, surface: SurfaceHandle) -> Result<(), PlatformError> {
+        let window = self
+            .surfaces
+            .remove(&surface)
+            .ok_or(PlatformError::UnknownSurface(surface))?;
+        // SAFETY: the window is owned by this backend and was created on this
+        // thread. Dropping the `Arc` before that would leave a dangling handle.
+        unsafe {
+            let _ = DestroyWindow(window.hwnd);
+        }
+        tracing::debug!(?surface, "destroyed wallpaper window");
+        Ok(())
+    }
+
+    fn resize_surface(
+        &mut self,
+        surface: SurfaceHandle,
+        size: (u32, u32),
+    ) -> Result<(), PlatformError> {
+        let window = self
+            .surfaces
+            .get(&surface)
+            .ok_or(PlatformError::UnknownSurface(surface))?;
+        if size.0 == 0 || size.1 == 0 {
+            return Err(PlatformError::Other(format!(
+                "refusing to resize a surface to {size:?}"
+            )));
+        }
+        // SAFETY: `hwnd` is live; only size and z-order change.
+        let result = unsafe {
+            SetWindowPos(
+                window.hwnd,
+                None,
+                0,
+                0,
+                size.0 as i32,
+                size.1 as i32,
+                SWP_NOACTIVATE | SWP_NOMOVE,
+            )
+        };
+        result
+            .map_err(|error| PlatformError::Other(format!("resizing a wallpaper window: {error}")))
+    }
+
+    fn poll_events(&mut self) -> Result<Vec<DisplayEvent>, PlatformError> {
+        pump_messages();
+
+        let mut events = Vec::new();
+        if DISPLAY_CHANGED.swap(false, Ordering::Relaxed) {
+            events.extend(self.refresh_monitors()?);
+        }
+
+        let paused = self
+            .shell_probe_paused_until
+            .is_some_and(|until| Instant::now() < until);
+        if !paused && self.last_shell_probe.elapsed() >= SHELL_PROBE_INTERVAL {
+            self.last_shell_probe = Instant::now();
+            if self.shell_lost() {
+                tracing::warn!("desktop shell restarted; surfaces must be re-created");
+                self.shell_probe_paused_until = Some(Instant::now() + Duration::from_secs(2));
+                events.push(DisplayEvent::ShellRestarted);
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities {
+            multi_monitor: true,
+            shell_restart_events: true,
+            ..BackendCapabilities::default()
+        }
+    }
+
+    fn native_window(&self, surface: SurfaceHandle) -> Option<Arc<dyn NativeWindow>> {
+        self.surfaces
+            .get(&surface)
+            .map(|window| Arc::clone(window) as Arc<dyn NativeWindow>)
+    }
+}
+
+/// Find the surface handle that belongs to `monitor`, if any.
+fn surface_for(
+    surfaces: &HashMap<SurfaceHandle, Arc<Win32Window>>,
+    monitor: &MonitorId,
+) -> SurfaceHandle {
+    surfaces
+        .iter()
+        .find(|(_, window)| &window.monitor == monitor)
+        .map(|(handle, _)| *handle)
+        .unwrap_or(SurfaceHandle(0))
+}
+
+fn module_handle() -> windows::Win32::Foundation::HINSTANCE {
+    // SAFETY: `GetModuleHandleW(None)` returns this process's module handle and
+    // requires no buffers.
+    unsafe { GetModuleHandleW(None) }
+        .map(|module| windows::Win32::Foundation::HINSTANCE(module.0))
+        .unwrap_or_default()
+}
+
+/// Per-monitor V2 awareness so `EnumDisplayMonitors` reports physical pixels.
+///
+/// The PRD asks for awareness in the manifest; a runtime call is equivalent for
+/// `lwed` and avoids shipping a manifest per binary. Documented in
+/// `docs/adr/0004-win32-desktop-attachment.md`.
+fn enable_dpi_awareness() {
+    // SAFETY: the call takes no pointers and is idempotent enough for our use.
+    match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        Ok(()) => tracing::debug!("per-monitor V2 DPI awareness enabled"),
+        // ERROR_ACCESS_DENIED means the awareness was already set by a manifest
+        // or by a host process; that is fine.
+        Err(error) => tracing::debug!(%error, "DPI awareness not changed (already set?)"),
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_to_string(buffer: &[u16]) -> String {
+    let end = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+unsafe extern "system" fn wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_DISPLAYCHANGE => {
+            DISPLAY_CHANGED.store(true, Ordering::Relaxed);
+            LRESULT(0)
+        }
+        // The GPU surface owns the pixels; tell Windows not to paint.
+        WM_ERASEBKGND => LRESULT(1),
+        // SAFETY: forwarding an unhandled message with the original arguments.
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn pump_messages() {
+    let mut message = MSG::default();
+    // SAFETY: standard message pump on the thread that owns the windows.
+    while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+        // SAFETY: `message` came from `PeekMessageW`.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+}
+
+/// Find the `WorkerW` that sits behind the desktop icon layer.
+///
+/// Sending [`SPAWN_WORKERW_MESSAGE`] to `Progman` makes Explorer create it. The
+/// layout differs between Windows builds, so the search always walks the tree
+/// instead of assuming a fixed parent.
+fn find_workerw() -> Option<HWND> {
+    let progman_class = wide("Progman");
+    let progman = unsafe { FindWindowW(PCWSTR::from_raw(progman_class.as_ptr()), PCWSTR::null()) }
+        .ok()
+        .filter(|window| !window.is_invalid());
+
+    if let Some(progman) = progman {
+        // SAFETY: documented (but undocumented by Microsoft) shell message.
+        unsafe {
+            SendMessageTimeoutW(
+                progman,
+                SPAWN_WORKERW_MESSAGE,
+                WPARAM(0xD),
+                LPARAM(0),
+                SMTO_NORMAL,
+                1000,
+                None,
+            );
+            SendMessageTimeoutW(
+                progman,
+                SPAWN_WORKERW_MESSAGE,
+                WPARAM(0xD),
+                LPARAM(1),
+                SMTO_NORMAL,
+                1000,
+                None,
+            );
+        }
+    }
+
+    // Locate the top-level window that hosts `SHELLDLL_DefView`.
+    let mut shell_host: Option<HWND> = None;
+    let mut context = ShellSearch {
+        result: &mut shell_host,
+    };
+    // SAFETY: the callback only reads the window tree and writes through a
+    // pointer that outlives the `EnumWindows` call.
+    let _ = unsafe {
+        EnumWindows(
+            Some(find_shell_host),
+            LPARAM(&mut context as *mut ShellSearch<'_> as isize),
+        )
+    };
+
+    if let Some(host) = shell_host {
+        let class = wide("WorkerW");
+        // SAFETY: the class buffer is live for the call; `host` is a valid window.
+        if let Ok(workerw) = unsafe {
+            FindWindowExW(
+                None,
+                Some(host),
+                PCWSTR::from_raw(class.as_ptr()),
+                PCWSTR::null(),
+            )
+        } {
+            if !workerw.is_invalid() {
+                return Some(workerw);
+            }
+        }
+    }
+
+    // Windows 11 keeps `SHELLDLL_DefView` under `Progman`; parenting to
+    // `Progman` and pushing the window to the bottom still puts it behind icons.
+    progman
+}
+
+struct ShellSearch<'a> {
+    result: &'a mut Option<HWND>,
+}
+
+unsafe extern "system" fn find_shell_host(window: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` was set by `find_workerw` to a live `ShellSearch`.
+    let context = unsafe { &mut *(lparam.0 as *mut ShellSearch<'_>) };
+    let class = wide("SHELLDLL_DefView");
+    // SAFETY: probing a live top-level window for a child of known class.
+    let found = unsafe {
+        FindWindowExW(
+            Some(window),
+            None,
+            PCWSTR::from_raw(class.as_ptr()),
+            PCWSTR::null(),
+        )
+    };
+    if let Ok(child) = found {
+        if !child.is_invalid() {
+            *context.result = Some(window);
+            return BOOL(0); // stop enumeration
+        }
+    }
+    BOOL(1) // keep going
+}
+
+unsafe extern "system" fn enum_monitor(
+    monitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` points at the `Vec<RawMonitor>` owned by `enumerate_monitors`.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<RawMonitor>) };
+    if let Some(raw) = raw_monitor(monitor) {
+        out.push(raw);
+    }
+    BOOL(1)
+}
+
+struct RawMonitor {
+    info: MonitorInfo,
+    rect: RECT,
+}
+
+fn raw_monitor(monitor: HMONITOR) -> Option<RawMonitor> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `MONITORINFOEXW` starts with a `MONITORINFO`, and `cbSize` tells
+    // Windows which layout to fill.
+    let ok = unsafe {
+        GetMonitorInfoW(
+            monitor,
+            &mut info as *mut MONITORINFOEXW as *mut MONITORINFO,
+        )
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+
+    let device_name = wide_to_string(&info.szDevice);
+    let rect = info.monitorInfo.rcMonitor;
+    let width = (rect.right - rect.left).max(1) as u32;
+    let height = (rect.bottom - rect.top).max(1) as u32;
+
+    // `GetDpiForMonitor` needs Shcore, which is present on every supported OS.
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    // SAFETY: out pointers are valid for the duration of the call.
+    let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    let scale = if dpi.is_ok() && dpi_x > 0 {
+        dpi_x as f32 / 96.0
+    } else {
+        1.0
+    };
+
+    // The monitor device string is the friendly name; `DeviceID` is the
+    // hardware path that stays stable across reboots and cable swaps.
+    let mut device = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    let name_buffer = wide(&device_name);
+    // SAFETY: `device` is a properly sized struct and the name buffer is live.
+    let enumerated =
+        unsafe { EnumDisplayDevicesW(PCWSTR::from_raw(name_buffer.as_ptr()), 0, &mut device, 0) };
+    let (name, edid) = if enumerated.as_bool() {
+        (
+            wide_to_string(&device.DeviceString),
+            wide_to_string(&device.DeviceID),
+        )
+    } else {
+        (device_name.clone(), String::new())
+    };
+
+    let friendly = if name.trim().is_empty() {
+        device_name.clone()
+    } else {
+        name
+    };
+
+    Some(RawMonitor {
+        info: MonitorInfo {
+            id: MonitorId::from_edid(&device_name, edid.as_bytes()),
+            name: friendly,
+            size_px: (width, height),
+            scale,
+            // Refresh rate is reported through `EnumDisplaySettingsW`, which is
+            // not wired up yet; `None` means "unknown", not 60 Hz.
+            refresh_hz: None,
+            position: (rect.left, rect.top),
+        },
+        rect,
+    })
+}
+
+fn enumerate_monitors() -> Result<(Vec<MonitorInfo>, HashMap<MonitorId, RECT>), PlatformError> {
+    let mut raw: Vec<RawMonitor> = Vec::new();
+    // SAFETY: `EnumDisplayMonitors` calls the callback synchronously; `raw`
+    // outlives the call.
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor),
+            LPARAM(&mut raw as *mut Vec<RawMonitor> as isize),
+        )
+    };
+    if !ok.as_bool() && raw.is_empty() {
+        return Err(PlatformError::Other(format!(
+            "enumerating displays: {}",
+            windows::core::Error::from_win32()
+        )));
+    }
+
+    let mut monitors = Vec::with_capacity(raw.len());
+    let mut rects = HashMap::with_capacity(raw.len());
+    for entry in raw {
+        rects.insert(entry.info.id.clone(), entry.rect);
+        monitors.push(entry.info);
+    }
+    // Primary monitor first, then left-to-right, so the order is stable.
+    monitors.sort_by_key(|monitor| (monitor.position.1, monitor.position.0));
+    Ok((monitors, rects))
+}
+
+/// Move and size a wallpaper window inside `parent`.
+fn place_window(hwnd: HWND, parent: HWND, rect: RECT) {
+    let mut parent_rect = RECT::default();
+    // SAFETY: `parent` is a live shell window; failure leaves `parent_rect` zeroed.
+    let _ = unsafe { GetWindowRect(parent, &mut parent_rect) };
+    let x = rect.left - parent_rect.left;
+    let y = rect.top - parent_rect.top;
+    let width = (rect.right - rect.left).max(1);
+    let height = (rect.bottom - rect.top).max(1);
+
+    // Put the window at the bottom of the shell's z-order so icons stay on top.
+    let bottom = HWND(std::ptr::dangling_mut::<c_void>());
+    // SAFETY: `hwnd` is a live wallpaper window; `bottom` is the documented
+    // `HWND_BOTTOM` sentinel.
+    let result = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(bottom),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+    };
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed to position a wallpaper window");
+    }
+}
+
+fn parent_class(hwnd: HWND) -> Option<String> {
+    // SAFETY: `hwnd` is only used to read its parent; a dead handle returns 0.
+    let parent = unsafe { GetParent(hwnd) }.ok()?;
+    if parent.is_invalid() {
+        return None;
+    }
+    let mut buffer = [0u16; 64];
+    // SAFETY: the buffer is 64 UTF-16 units, the documented maximum class name.
+    let len = unsafe { GetClassNameW(parent, &mut buffer) };
+    if len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buffer[..len as usize]))
+}
+
+fn is_shell_host(class: &str) -> bool {
+    class.eq_ignore_ascii_case("WorkerW") || class.eq_ignore_ascii_case("Progman")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_strings_are_nul_terminated() {
+        let buffer = wide("WorkerW");
+        assert_eq!(buffer.last(), Some(&0));
+        assert_eq!(wide_to_string(&buffer), "WorkerW");
+    }
+
+    #[test]
+    fn wide_to_string_stops_at_the_first_nul() {
+        let buffer = [b'A' as u16, b'B' as u16, 0, b'C' as u16];
+        assert_eq!(wide_to_string(&buffer), "AB");
+    }
+
+    #[test]
+    fn shell_hosts_are_recognized_case_insensitively() {
+        assert!(is_shell_host("WorkerW"));
+        assert!(is_shell_host("workerw"));
+        assert!(is_shell_host("Progman"));
+        assert!(!is_shell_host("Shell_TrayWnd"));
+    }
+}

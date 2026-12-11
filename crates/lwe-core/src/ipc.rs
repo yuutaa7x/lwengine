@@ -7,10 +7,11 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::config::{Fit, WallpaperSpec};
 use crate::monitor::MonitorInfo;
 
 /// Bumped whenever the request/response shape changes incompatibly.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// A client request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,7 +22,7 @@ pub struct Request {
 }
 
 /// Supported commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
     Ping,
@@ -30,6 +31,30 @@ pub enum Command {
     ConfigPath,
     ConfigShow,
     ConfigValidate,
+    /// Assign a wallpaper. `monitor` is a stable monitor ID; `all` targets the
+    /// `[default]` section instead. Exactly one of them must be set.
+    SetWallpaper {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+        #[serde(default)]
+        all: bool,
+        spec: WallpaperSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fit: Option<Fit>,
+    },
+    /// Clear the assignment for one monitor (or the default section).
+    ClearWallpaper {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    /// Stop rendering without changing the config.
+    Pause,
+    /// Resume rendering after [`Command::Pause`].
+    Resume,
+    /// Re-read the config from disk and apply it.
+    Reload,
 }
 
 /// A daemon response.
@@ -79,9 +104,19 @@ pub enum Payload {
         monitors: usize,
         config_path: String,
         backend: String,
+        /// Rendering is paused by the user.
+        paused: bool,
+        /// Monitors with an assigned wallpaper.
+        assignments: usize,
+        /// Monitors whose desktop surface is attached and rendering.
+        attached: usize,
     },
     Monitors {
         monitors: Vec<MonitorInfo>,
+    },
+    /// Confirmation for state-changing commands.
+    Ack {
+        message: String,
     },
     ConfigPath {
         path: String,

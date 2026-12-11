@@ -6,20 +6,20 @@ Dibangun dengan **Rust** + **wgpu** (DX12 di Windows, Vulkan di Linux).
 Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 
 ![CI](https://github.com/yuutaa7x/lwengine/actions/workflows/ci.yml/badge.svg)
-![status](https://img.shields.io/badge/status-M0%20foundation-orange)
+![status](https://img.shields.io/badge/status-M1%20windows%20shell-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
 ![language](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)
 ![license](https://img.shields.io/badge/license-TBD-lightgrey)
 
-> ## 🚧 Status: M0 selesai — fondasi berjalan, desktop attach menyusul
+> ## 🚧 Status: M1 selesai (Windows) — wallpaper menempel di desktop
 >
-> Workspace Rust sudah bisa di-build dan dijalankan: 7 crate, config TOML, IPC
-> named pipe/Unix socket, CLI, `doctor`, logging, CI, dan demo render wgpu.
-> **Wallpaper belum menempel ke desktop** — backend yang ada masih `headless`.
-> Attach ke `WorkerW` (M1) dan Linux (M4–M5) sedang dalam pengerjaan.
+> Di Windows, `lwed` menempelkan window ke `WorkerW` di belakang ikon desktop,
+> merender gambar atau shader WGSL, dan pulih sendiri setelah `explorer.exe`
+> restart. Backend Linux (M4–M5) belum ada; di sana daemon masih `headless`.
 >
-> Yang bisa dicoba sekarang: `cargo run -p lwe-daemon`, `lwe doctor`,
-> `lwe config show`, dan `cargo run -p lwe-render --example gradient`.
+> Yang bisa dicoba sekarang: `lwe set image:<file> --all`,
+> `lwe set shader:plasma`, `lwe pause` / `lwe resume`, `lwe status --json`,
+> `lwe doctor`, dan `cargo run -p lwe-render --example gradient`.
 > Perintah lain di README ini adalah target antarmuka dan ditandai sesuai
 > statusnya.
 
@@ -209,7 +209,7 @@ cd lwengine
 # build semua crate
 cargo build --workspace
 
-# jalankan daemon (M0: headless backend, tanpa attach ke desktop)
+# jalankan daemon (Windows: langsung menempel ke desktop)
 cargo run -p lwe-daemon -- --verbose
 
 # di terminal lain: cek status
@@ -241,7 +241,7 @@ RUST_LOG=lwe_core=debug,lwe_render=debug,lwe_platform=trace cargo run -p lwe-dae
 
 ## Penggunaan
 
-Status tiap perintah pada M0:
+Status tiap perintah pada M1:
 
 | Perintah | Status |
 | --- | --- |
@@ -249,7 +249,7 @@ Status tiap perintah pada M0:
 | `lwe config path \| show \| validate` | ✅ tersedia |
 | `lwe logs --tail N` | ✅ tersedia |
 | `lwe ping`, `status`, `list` | ✅ tersedia (daemon harus berjalan) |
-| `lwe set`, `pause`, `resume`, `reload` | 🚧 M1 |
+| `lwe set`, `pause`, `resume`, `reload` | ✅ tersedia (Windows) |
 | `lwe library add \| scan` | 🚧 M2 |
 
 ```bash
@@ -264,7 +264,7 @@ lwe config validate
 # daemon: jalankan di terminal terpisah
 lwed --verbose
 
-# monitor yang terdeteksi (M0 masih headless)
+# monitor yang terdeteksi (Windows: monitor desktop sungguhan)
 lwe list
 lwe status --json
 
@@ -339,7 +339,7 @@ Ringkasan; detail exit criteria per milestone di [`docs/ROADMAP.md`](docs/ROADMA
 | Milestone | Fokus | Durasi | Status |
 | --- | --- | --- | --- |
 | **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | 2 minggu | ✅ Selesai |
-| **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | 3 minggu | 🚧 Berikutnya |
+| **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | 3 minggu | ✅ Selesai (multi-monitor & AVIF belum diuji) |
 | **M2** | Media pipeline: video, HW decode, frame pacing, library watcher | 3 minggu | Belum mulai |
 | **M3** | Windows beta: power rules, autostart, installer, tray | 2 minggu | Belum mulai |
 | **M4** | Linux X11: desktop window, EWMH, `.deb` + AppImage | 2 minggu | Belum mulai |
@@ -352,7 +352,7 @@ Total ±18 minggu kerja (≈5 bulan kalender dengan buffer untuk 1–2 engineer)
 
 ## Struktur repository
 
-Workspace sudah ada; backend `win32`, `x11`, dan `wayland` menyusul di M1/M4/M5.
+Backend `win32` sudah ada (M1); `x11` dan `wayland` menyusul di M4/M5.
 
 ```
 lwengine/

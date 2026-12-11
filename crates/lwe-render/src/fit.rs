@@ -1,68 +1,155 @@
-//! Wallpaper fit math, shared by every content source.
+//! How a wallpaper is mapped onto a monitor.
+//!
+//! The transform is expressed twice: `ndc_*` positions the quad in clip space,
+//! `uv_*` selects the part of the source texture to sample. Doing the math on
+//! the CPU keeps the shader tiny and makes every fit mode testable.
 
 use lwe_core::config::Fit;
 
-/// Scale factors `(x, y)` that map a `source` rectangle onto a `target` one.
+/// Scale/offset applied by the image shader.
 ///
-/// Returns `(1.0, 1.0)` for degenerate inputs to keep callers panic-free.
-pub fn fit_scale(fit: Fit, source: (u32, u32), target: (u32, u32)) -> (f32, f32) {
-    if source.0 == 0 || source.1 == 0 || target.0 == 0 || target.1 == 0 {
-        return (1.0, 1.0);
+/// Layout matches `image.wgsl`: four `vec2<f32>` (32 bytes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FitTransform {
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub ndc_scale: [f32; 2],
+    pub ndc_offset: [f32; 2],
+}
+
+impl FitTransform {
+    pub const IDENTITY: Self = Self {
+        uv_scale: [1.0, 1.0],
+        uv_offset: [0.0, 0.0],
+        ndc_scale: [1.0, 1.0],
+        ndc_offset: [0.0, 0.0],
+    };
+
+    /// Packed uniform data in the order the shader expects.
+    pub fn to_uniform(self) -> [f32; 8] {
+        [
+            self.uv_scale[0],
+            self.uv_scale[1],
+            self.uv_offset[0],
+            self.uv_offset[1],
+            self.ndc_scale[0],
+            self.ndc_scale[1],
+            self.ndc_offset[0],
+            self.ndc_offset[1],
+        ]
     }
-    let scale_x = target.0 as f32 / source.0 as f32;
-    let scale_y = target.1 as f32 / source.1 as f32;
+}
+
+/// Compute the transform for `fit`.
+///
+/// Zero-sized inputs fall back to the identity so a transient resize cannot
+/// produce NaNs.
+pub fn fit_transform(fit: Fit, source: (u32, u32), target: (u32, u32)) -> FitTransform {
+    if source.0 == 0 || source.1 == 0 || target.0 == 0 || target.1 == 0 {
+        return FitTransform::IDENTITY;
+    }
+    let source_aspect = source.0 as f32 / source.1 as f32;
+    let target_aspect = target.0 as f32 / target.1 as f32;
+    let mut transform = FitTransform::IDENTITY;
+
     match fit {
         Fit::Cover => {
-            let scale = scale_x.max(scale_y);
-            (scale, scale)
+            if source_aspect > target_aspect {
+                // Source is wider: crop the left/right edges.
+                let scale = target_aspect / source_aspect;
+                transform.uv_scale = [scale, 1.0];
+                transform.uv_offset = [(1.0 - scale) / 2.0, 0.0];
+            } else {
+                // Source is taller: crop top/bottom.
+                let scale = source_aspect / target_aspect;
+                transform.uv_scale = [1.0, scale];
+                transform.uv_offset = [0.0, (1.0 - scale) / 2.0];
+            }
         }
         Fit::Contain => {
-            let scale = scale_x.min(scale_y);
-            (scale, scale)
+            if source_aspect > target_aspect {
+                // Image is wider: letterbox above and below.
+                transform.ndc_scale = [1.0, target_aspect / source_aspect];
+            } else {
+                transform.ndc_scale = [source_aspect / target_aspect, 1.0];
+            }
         }
-        Fit::Stretch => (scale_x, scale_y),
-        Fit::Center => (1.0, 1.0),
+        Fit::Stretch => {}
+        Fit::Center => {
+            transform.ndc_scale = [
+                source.0 as f32 / target.0 as f32,
+                source.1 as f32 / target.1 as f32,
+            ];
+        }
     }
+
+    transform
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SOURCE: (u32, u32) = (1920, 1080);
-    const TARGET: (u32, u32) = (2560, 1080);
-
     #[test]
-    fn cover_fills_and_crops() {
-        let (x, y) = fit_scale(Fit::Cover, SOURCE, TARGET);
-        assert!((x - 2560.0 / 1920.0).abs() < f32::EPSILON);
-        assert_eq!(x, y);
-        assert!(x * SOURCE.0 as f32 >= TARGET.0 as f32);
-        assert!(y * SOURCE.1 as f32 >= TARGET.1 as f32);
+    fn stretch_is_identity() {
+        let transform = fit_transform(Fit::Stretch, (100, 100), (1920, 1080));
+        assert_eq!(transform, FitTransform::IDENTITY);
     }
 
     #[test]
-    fn contain_fits_inside() {
-        let (x, y) = fit_scale(Fit::Contain, SOURCE, TARGET);
-        assert_eq!(x, y);
-        assert!(x * SOURCE.0 as f32 <= TARGET.0 as f32);
-        assert!(y * SOURCE.1 as f32 <= TARGET.1 as f32);
+    fn cover_crops_the_wider_source() {
+        // 16:9 image on a 4:3 screen: scale down the horizontal UV range.
+        let transform = fit_transform(Fit::Cover, (1920, 1080), (1024, 768));
+        assert!(transform.uv_scale[0] < 1.0);
+        assert_eq!(transform.uv_scale[1], 1.0);
+        assert_eq!(transform.ndc_scale, [1.0, 1.0]);
+        let start = transform.uv_offset[0];
+        assert!(start > 0.0);
+        assert!((start * 2.0 + transform.uv_scale[0] - 1.0).abs() < 1e-6);
     }
 
     #[test]
-    fn stretch_uses_both_axes() {
-        let (x, y) = fit_scale(Fit::Stretch, SOURCE, TARGET);
-        assert!(x > y);
+    fn contain_letterboxes_without_cropping() {
+        let transform = fit_transform(Fit::Contain, (1920, 1080), (1024, 768));
+        assert_eq!(transform.uv_scale, [1.0, 1.0]);
+        assert!(transform.ndc_scale[1] < 1.0);
+        assert_eq!(transform.ndc_scale[0], 1.0);
     }
 
     #[test]
-    fn center_keeps_native_size() {
-        assert_eq!(fit_scale(Fit::Center, SOURCE, TARGET), (1.0, 1.0));
+    fn contain_with_tall_source_letterboxes_on_the_sides() {
+        let transform = fit_transform(Fit::Contain, (1080, 1920), (1920, 1080));
+        assert!(transform.ndc_scale[0] < 1.0);
+        assert_eq!(transform.ndc_scale[1], 1.0);
     }
 
     #[test]
-    fn degenerate_inputs_do_not_panic() {
-        assert_eq!(fit_scale(Fit::Cover, (0, 0), TARGET), (1.0, 1.0));
-        assert_eq!(fit_scale(Fit::Contain, SOURCE, (0, 0)), (1.0, 1.0));
+    fn center_uses_the_pixel_ratio() {
+        let transform = fit_transform(Fit::Center, (960, 540), (1920, 1080));
+        assert_eq!(transform.ndc_scale, [0.5, 0.5]);
+        assert_eq!(transform.ndc_offset, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn zero_sizes_are_safe() {
+        assert_eq!(
+            fit_transform(Fit::Cover, (0, 0), (1920, 1080)),
+            FitTransform::IDENTITY
+        );
+    }
+
+    #[test]
+    fn uniform_packing_order_is_stable() {
+        let transform = FitTransform {
+            uv_scale: [1.0, 2.0],
+            uv_offset: [3.0, 4.0],
+            ndc_scale: [5.0, 6.0],
+            ndc_offset: [7.0, 8.0],
+        };
+        assert_eq!(
+            transform.to_uniform(),
+            [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+        );
+        assert_eq!(std::mem::size_of::<[f32; 8]>(), 32);
     }
 }

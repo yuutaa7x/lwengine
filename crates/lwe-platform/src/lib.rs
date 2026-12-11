@@ -3,12 +3,17 @@
 //! The contract is deliberately small. Backends own native windows/surfaces and
 //! report OS facts; policy decisions stay in `lwe-core`.
 //!
-//! M0 ships only the `headless` backend. Real backends are added in M1
-//! (`win32`), M4 (`x11`), and M5 (`wayland`).
+//! `headless` is always available; `win32` (behind `backend-win32`) attaches to
+//! the Explorer desktop; `x11` (M4) and `wayland` (M5) follow.
 
 use std::fmt;
+use std::sync::Arc;
 
 pub use lwe_core::monitor::{MonitorId, MonitorInfo};
+pub use lwe_core::native::NativeWindow;
+
+#[cfg(all(windows, feature = "backend-win32"))]
+pub mod win32;
 
 /// Opaque handle to a render surface owned by a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -61,10 +66,26 @@ pub trait DisplayBackend: Send + fmt::Debug {
     fn poll_events(&mut self) -> Result<Vec<DisplayEvent>, PlatformError>;
 
     fn capabilities(&self) -> BackendCapabilities;
+
+    /// Borrow the native window behind `surface`, so the renderer can create a
+    /// GPU surface. Backends without real windows return `None`.
+    fn native_window(&self, surface: SurfaceHandle) -> Option<Arc<dyn NativeWindow>> {
+        let _ = surface;
+        None
+    }
 }
 
 /// Select the best backend compiled into this build.
 pub fn detect() -> Result<Box<dyn DisplayBackend>, PlatformError> {
+    #[cfg(all(windows, feature = "backend-win32"))]
+    {
+        match win32::Win32Backend::new() {
+            Ok(backend) => return Ok(Box::new(backend)),
+            Err(error) => {
+                tracing::warn!(%error, "win32 backend unavailable; using headless");
+            }
+        }
+    }
     #[cfg(feature = "backend-headless")]
     {
         Ok(Box::new(headless::HeadlessBackend::new()))

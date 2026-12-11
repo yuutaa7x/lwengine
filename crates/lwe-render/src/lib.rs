@@ -1,18 +1,22 @@
 //! GPU rendering core for LWEngine.
 //!
-//! The renderer is surface-agnostic: callers hand it a `TextureView` (from a
-//! window surface or an offscreen texture) plus the frame size. Platform
+//! The renderer is surface-agnostic: callers hand it a native window handle
+//! (via `lwe-core`) or an offscreen texture view plus the frame size. Platform
 //! backends own native windows; this crate never imports OS windowing types.
 
 mod fit;
 mod gpu;
 mod gradient;
 mod offscreen;
+mod renderer;
+mod shader;
 
-pub use fit::fit_scale;
+pub use fit::{FitTransform, fit_transform};
 pub use gpu::Gpu;
 pub use gradient::Gradient;
 pub use offscreen::Offscreen;
+pub use renderer::Renderer;
+pub use shader::{BUILTIN_PLASMA, ImageWallpaper, ShaderWallpaper, builtin_shader, validate_wgsl};
 
 /// Errors from GPU initialization or rendering.
 #[derive(Debug, thiserror::Error)]
@@ -21,6 +25,14 @@ pub enum RenderError {
     NoAdapter(String),
     #[error("failed to request GPU device: {0}")]
     Device(String),
+    #[error("surface error: {0}")]
+    Surface(String),
+    #[error("no render target for surface handle {0}")]
+    UnknownTarget(u64),
+    #[error("invalid shader:\n{message}")]
+    Shader { message: String },
+    #[error("failed to upload texture: {0}")]
+    Upload(String),
 }
 
 /// Pick an sRGB surface format when the surface offers one.

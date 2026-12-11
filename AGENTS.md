@@ -10,19 +10,22 @@ Read order: this file → `docs/PRD.md` (requirements, IDs) → `docs/ROADMAP.md
 
 A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Two binaries: `lwed` (daemon, owns displays and render loop) and `lwe` (CLI client, talks over local IPC). A GUI is planned, not present.
 
-**Current state: M0 complete.** The workspace builds and runs: config, logging,
-path resolution, IPC (named pipe / Unix socket), CLI, `doctor`, headless
-platform backend, and an offscreen/windowed wgpu gradient. There is **no desktop
-attachment yet** — the only backend is `headless`. M1 adds the Windows
-`WorkerW` backend and the render loop. Verify files before editing; do not
-assume features described in the PRD already exist.
+**Current state: M1 complete on Windows.** The workspace builds and runs:
+config, logging, path resolution, IPC (named pipe / Unix socket), CLI, `doctor`,
+and two platform backends — `win32` (wallpaper window parented to the desktop
+`WorkerW`) and `headless`. On Windows `lwed` renders an image or a WGSL shader
+behind the desktop icons and re-attaches after an `explorer.exe` restart. Design
+rationale is in ADR-0004.
 
-Known M0 gaps (do not report these as new bugs):
+Known gaps (do not report these as new bugs):
 
-- `lwed` never creates a window or renders a wallpaper; it enumerates the
-  headless monitor and serves IPC.
-- `lwe set`, `pause`, `resume`, `reload`, and `library` are not implemented.
-- `lwe list` shows only the headless monitor.
+- Linux is still `headless`; x11/wayland backends are M4/M5.
+- Video wallpapers are not implemented (M2); `video:` sources fail with a clear
+  error.
+- AVIF is not decoded; PNG, JPEG, and WebP are.
+- DPI awareness V2 is set at runtime, not via manifest (M3).
+- Multi-monitor and mixed-DPI setups are untested — only a single-monitor machine
+  has been used so far.
 - No autostart, tray, installer, or updater yet.
 
 **Language conventions**
@@ -84,7 +87,7 @@ lwe-daemon ──► lwe-core ──► (traits only)
 - `lwe-core` depends on **no** platform, GPU, or codec crate. It defines traits and data.
 - `lwe-platform` may depend on `lwe-core` (for traits/types), never on `lwe-render` or `lwe-media`.
 - `lwe-render` takes raw surface handles; it must not import `windows`/`x11rb`/`wayland-client` types.
-- Feature flags: `backend-headless` exists today (default). `backend-win32`, `backend-x11`, `backend-wayland`, and `video-ffmpeg` are added together with their implementations (M1/M4/M5/M2) — do not declare empty flags. Default features must build on Windows **and** Linux.
+- Feature flags: `backend-headless` (default) and `backend-win32` exist today. `backend-x11`, `backend-wayland`, and `video-ffmpeg` are added together with their implementations (M4/M5/M2) — do not declare empty flags. Default features must build on Windows **and** Linux.
 
 ---
 

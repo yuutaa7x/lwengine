@@ -4,9 +4,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::{Context as _, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use lwe_core::VERSION;
-use lwe_core::config::{Config, ConfigError};
+use lwe_core::config::{Config, ConfigError, Fit, WallpaperSpec};
 use lwe_core::ipc::{self, Command as IpcCommand, Payload, Request};
 use lwe_core::paths::ProjectPaths;
 
@@ -27,6 +27,33 @@ enum CliCommand {
     Ping,
     /// Show daemon status: uptime, backend, monitors.
     Status,
+    /// Assign a wallpaper to one monitor or to every monitor.
+    Set {
+        /// Wallpaper reference, e.g. `image:C:/Pictures/a.png` or `shader:plasma`.
+        spec: String,
+        /// Stable monitor ID from `lwe list`.
+        #[arg(long, value_name = "ID")]
+        monitor: Option<String>,
+        /// Apply to every monitor without an explicit assignment.
+        #[arg(long)]
+        all: bool,
+        /// How the image is scaled to the monitor.
+        #[arg(long, value_enum)]
+        fit: Option<FitArg>,
+    },
+    /// Remove the wallpaper assignment for one monitor or the default.
+    Clear {
+        #[arg(long, value_name = "ID")]
+        monitor: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Stop rendering without changing the config.
+    Pause,
+    /// Resume rendering after `pause`.
+    Resume,
+    /// Re-read the config from disk.
+    Reload,
     /// List monitors with their stable IDs.
     List,
     /// Inspect or validate the configuration file.
@@ -54,6 +81,26 @@ enum ConfigCommand {
     Validate,
 }
 
+/// CLI-side fit mode; mirrors [`Fit`] so core stays free of clap.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum FitArg {
+    Cover,
+    Contain,
+    Stretch,
+    Center,
+}
+
+impl From<FitArg> for Fit {
+    fn from(value: FitArg) -> Self {
+        match value {
+            FitArg::Cover => Self::Cover,
+            FitArg::Contain => Self::Contain,
+            FitArg::Stretch => Self::Stretch,
+            FitArg::Center => Self::Center,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -71,6 +118,46 @@ async fn run() -> anyhow::Result<()> {
         }
         CliCommand::Status => {
             let payload = send(IpcCommand::Status).await?;
+            print_payload(&payload, cli.json);
+        }
+        CliCommand::Set {
+            spec,
+            monitor,
+            all,
+            fit,
+        } => {
+            let spec: WallpaperSpec = spec
+                .parse()
+                .with_context(|| format!("invalid wallpaper spec `{spec}`"))?;
+            if all == monitor.is_some() {
+                bail!("pass exactly one of `--monitor <id>` or `--all`");
+            }
+            let payload = send(IpcCommand::SetWallpaper {
+                monitor,
+                all,
+                spec,
+                fit: fit.map(Fit::from),
+            })
+            .await?;
+            print_payload(&payload, cli.json);
+        }
+        CliCommand::Clear { monitor, all } => {
+            if all == monitor.is_some() {
+                bail!("pass exactly one of `--monitor <id>` or `--all`");
+            }
+            let payload = send(IpcCommand::ClearWallpaper { monitor, all }).await?;
+            print_payload(&payload, cli.json);
+        }
+        CliCommand::Pause => {
+            let payload = send(IpcCommand::Pause).await?;
+            print_payload(&payload, cli.json);
+        }
+        CliCommand::Resume => {
+            let payload = send(IpcCommand::Resume).await?;
+            print_payload(&payload, cli.json);
+        }
+        CliCommand::Reload => {
+            let payload = send(IpcCommand::Reload).await?;
             print_payload(&payload, cli.json);
         }
         CliCommand::List => {
@@ -195,13 +282,19 @@ fn print_payload(payload: &Payload, json: bool) {
             monitors,
             config_path,
             backend,
+            paused,
+            assignments,
+            attached,
         } => {
             println!("lwed {version} (protocol {protocol})");
-            println!("backend:  {backend}");
-            println!("uptime:   {uptime_secs}s");
-            println!("monitors: {monitors}");
-            println!("config:   {config_path}");
+            println!("backend:    {backend}");
+            println!("uptime:     {uptime_secs}s");
+            println!("monitors:   {monitors}");
+            println!("wallpapers: {assignments} assigned, {attached} rendering");
+            println!("paused:     {paused}");
+            println!("config:     {config_path}");
         }
+        Payload::Ack { message } => println!("{message}"),
         Payload::Monitors { monitors } => {
             if monitors.is_empty() {
                 println!("no monitors detected");

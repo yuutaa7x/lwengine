@@ -16,7 +16,9 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 lwe-core = { workspace = true, features = ["ipc"] }
+lwe-media.workspace = true
 lwe-platform.workspace = true
+lwe-render.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

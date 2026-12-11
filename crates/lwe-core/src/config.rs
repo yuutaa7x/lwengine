@@ -275,6 +275,64 @@ impl Config {
     pub fn to_toml(&self) -> Result<String, ConfigError> {
         Ok(toml::to_string_pretty(self)?)
     }
+
+    /// Persist the config, creating the parent directory.
+    ///
+    /// The write goes to a sibling temp file first so a crash cannot leave a
+    /// truncated `config.toml` behind. Renaming over an existing file is not
+    /// atomic on Windows, so the destination is removed first; the window is
+    /// tiny and the temp file still contains the full document.
+    pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
+        self.validate()?;
+        let text = self.to_toml()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ConfigError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        let temp = path.with_extension("toml.tmp");
+        std::fs::write(&temp, text).map_err(|source| ConfigError::Write {
+            path: temp.clone(),
+            source,
+        })?;
+        if path.exists() {
+            std::fs::remove_file(path).map_err(|source| ConfigError::Write {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        std::fs::rename(&temp, path).map_err(|source| ConfigError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Assign a wallpaper to one monitor, replacing any previous assignment.
+    pub fn set_monitor_wallpaper(
+        &mut self,
+        monitor: &crate::monitor::MonitorId,
+        spec: WallpaperSpec,
+        fit: Option<Fit>,
+    ) {
+        let entry = self
+            .monitors
+            .entry(monitor.as_str().to_owned())
+            .or_default();
+        entry.wallpaper = Some(spec);
+        if let Some(fit) = fit {
+            entry.fit = Some(fit);
+        }
+    }
+
+    /// Assign a wallpaper to every monitor without an explicit entry.
+    pub fn set_default_wallpaper(&mut self, spec: WallpaperSpec, fit: Option<Fit>) {
+        let entry = self.default.get_or_insert_with(MonitorConfig::default);
+        entry.wallpaper = Some(spec);
+        if let Some(fit) = fit {
+            entry.fit = Some(fit);
+        }
+    }
 }
 
 impl WallpaperSpec {
@@ -302,6 +360,12 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("failed to serialize config: {0}")]
     Serialize(#[from] toml::ser::Error),
+    #[error("failed to write config at {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid config value at `{field}`: {reason}")]
     Invalid { field: String, reason: String },
     #[error("invalid wallpaper spec `{value}`: {reason}")]
@@ -437,5 +501,50 @@ wallpaper = "hologram:x.bin"
         let rendered = config.to_toml().expect("must serialize");
         let reparsed: Config = toml::from_str(&rendered).expect("must roundtrip");
         assert_eq!(config, reparsed);
+    }
+
+    #[test]
+    fn assign_and_reload_monitor_wallpaper() {
+        let mut config = Config::default();
+        let monitor: crate::monitor::MonitorId = "DP-1:0xAB".parse().expect("valid id");
+        config.set_monitor_wallpaper(
+            &monitor,
+            WallpaperSpec::from_str("image:test.png").expect("valid spec"),
+            Some(Fit::Contain),
+        );
+        let rendered = config.to_toml().expect("must serialize");
+        let reparsed: Config = toml::from_str(&rendered).expect("must roundtrip");
+        let entry = &reparsed.monitors["DP-1:0xAB"];
+        assert_eq!(
+            entry.wallpaper.as_ref().map(ToString::to_string),
+            Some("image:test.png".to_owned())
+        );
+        assert_eq!(entry.fit, Some(Fit::Contain));
+    }
+
+    #[test]
+    fn save_is_atomic_and_reloadable() {
+        let dir = std::env::temp_dir().join(format!(
+            "lwe-config-save-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let path = dir.join("config.toml");
+        let mut config = Config::default();
+        config.general.fps_cap = 30;
+        config.save(&path).expect("first save must succeed");
+        config.general.fps_cap = 45;
+        config.save(&path).expect("second save must succeed");
+
+        let loaded = Config::load(&path).expect("must reload");
+        assert_eq!(loaded.general.fps_cap, 45);
+        assert!(
+            !path.with_extension("toml.tmp").exists(),
+            "temp left behind"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,10 +1,12 @@
 //! Frame sources for wallpapers.
 //!
-//! M0 defines the contract only: decoders (image, video) land in M2. Sources
-//! run on worker threads and hand frames to the render thread through a
-//! bounded channel (see INV-5 in `AGENTS.md`).
+//! M1 decodes still images ([`image`]); the video decoder and the worker
+//! pipeline land in M2. Sources run on worker threads and hand frames to the
+//! render thread through a bounded channel (see INV-5 in `AGENTS.md`).
 
 use std::time::Duration;
+
+pub mod image;
 
 /// One decoded frame in tightly packed RGBA8.
 #[derive(Debug, Clone, PartialEq, Eq)]

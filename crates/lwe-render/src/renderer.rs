@@ -1,0 +1,372 @@
+//! Owns one wgpu surface per monitor and draws the assigned content.
+//!
+//! The renderer borrows native windows through [`lwe_core::native::NativeWindow`],
+//! never OS types. Surfaces are created from the backend-owned window handle and
+//! dropped before the backend destroys the window.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use lwe_core::config::Fit;
+use lwe_core::native::NativeWindow;
+
+use crate::gpu::Gpu;
+use crate::shader::{ImageWallpaper, ShaderWallpaper};
+use crate::{RenderError, preferred_format};
+
+/// Content assigned to one monitor.
+#[derive(Debug)]
+enum Content {
+    Image(ImageWallpaper),
+    Shader(ShaderWallpaper),
+}
+
+impl Content {
+    const fn is_animated(&self) -> bool {
+        matches!(self, Self::Shader(_))
+    }
+}
+
+/// A monitor surface plus its current content.
+#[derive(Debug)]
+struct Target {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    content: Option<Content>,
+    /// Kept to check whether the desktop shell destroyed the window.
+    window: Arc<dyn NativeWindow>,
+}
+
+/// Creates and drives wallpaper surfaces.
+#[derive(Debug)]
+pub struct Renderer {
+    gpu: Gpu,
+    targets: BTreeMap<u64, Target>,
+    started: Instant,
+}
+
+impl Renderer {
+    /// Create a renderer and attach every `(surface handle, window)` pair.
+    ///
+    /// With no windows the GPU is still initialized so the daemon can report
+    /// adapter information and switch to a real backend later.
+    pub fn new(windows: &[(u64, Arc<dyn NativeWindow>)]) -> Result<Self, RenderError> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+
+        let mut surfaces = Vec::new();
+        for (key, window) in windows {
+            match instance.create_surface(Arc::clone(window)) {
+                Ok(surface) => surfaces.push((*key, Arc::clone(window), surface)),
+                Err(error) => {
+                    tracing::warn!(key, %error, "failed to create a GPU surface; skipping monitor");
+                }
+            }
+        }
+
+        let compatible = surfaces.first().map(|(_, _, surface)| surface);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: compatible,
+        }))
+        .ok_or_else(|| {
+            RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
+        })?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("lwengine"),
+                ..Default::default()
+            },
+            None,
+        ))
+        .map_err(|error| RenderError::Device(error.to_string()))?;
+
+        let gpu = Gpu::from_parts(instance, adapter, device, queue);
+        let mut targets = BTreeMap::new();
+        for (key, window, surface) in surfaces {
+            match configure_surface(gpu.adapter(), &surface, window.size()) {
+                Ok(config) => {
+                    surface.configure(gpu.device(), &config);
+                    targets.insert(
+                        key,
+                        Target {
+                            surface,
+                            config,
+                            content: None,
+                            window,
+                        },
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(key, %error, "failed to configure a GPU surface");
+                }
+            }
+        }
+
+        let info = gpu.adapter_info();
+        tracing::info!(
+            adapter = %info.name,
+            backend = ?info.backend,
+            device_type = ?info.device_type,
+            targets = targets.len(),
+            "GPU renderer ready"
+        );
+
+        Ok(Self {
+            gpu,
+            targets,
+            started: Instant::now(),
+        })
+    }
+
+    /// Add or replace the surface for `key`.
+    ///
+    /// The adapter chosen before this window existed may not be able to present
+    /// to it; in that case the renderer rebinds to a compatible adapter. Existing
+    /// targets then have to reconfigure their surfaces and lose their content,
+    /// so callers re-upload everything they had applied.
+    pub fn attach(&mut self, key: u64, window: Arc<dyn NativeWindow>) -> Result<(), RenderError> {
+        let surface = self
+            .gpu
+            .instance()
+            .create_surface(Arc::clone(&window))
+            .map_err(|error| RenderError::Surface(error.to_string()))?;
+
+        if surface
+            .get_capabilities(self.gpu.adapter())
+            .formats
+            .is_empty()
+        {
+            tracing::info!("adapter cannot present to the wallpaper window; rebinding");
+            self.gpu.rebind(&surface)?;
+            reset_targets(&self.gpu, &mut self.targets);
+        }
+
+        let config = configure_surface(self.gpu.adapter(), &surface, window.size())?;
+        surface.configure(self.gpu.device(), &config);
+        self.targets.insert(
+            key,
+            Target {
+                surface,
+                config,
+                content: None,
+                window,
+            },
+        );
+        Ok(())
+    }
+
+    /// Drop the surface for `key` (must happen before the window is destroyed).
+    pub fn detach(&mut self, key: u64) {
+        self.targets.remove(&key);
+    }
+
+    pub fn detach_all(&mut self) {
+        self.targets.clear();
+    }
+
+    pub fn has_target(&self, key: u64) -> bool {
+        self.targets.contains_key(&key)
+    }
+
+    pub fn target_size(&self, key: u64) -> Option<(u32, u32)> {
+        self.targets
+            .get(&key)
+            .map(|target| (target.config.width, target.config.height))
+    }
+
+    pub fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.gpu.adapter_info()
+    }
+
+    /// True when at least one target needs a new frame every tick.
+    pub fn has_animation(&self) -> bool {
+        self.targets
+            .values()
+            .any(|target| target.content.as_ref().is_some_and(Content::is_animated))
+    }
+
+    /// Upload an image and make it the content of `key`.
+    pub fn set_image(
+        &mut self,
+        key: u64,
+        source_size: (u32, u32),
+        rgba: &[u8],
+        fit: Fit,
+    ) -> Result<(), RenderError> {
+        let target = self
+            .targets
+            .get_mut(&key)
+            .ok_or(RenderError::UnknownTarget(key))?;
+        let image = ImageWallpaper::new(
+            self.gpu.device(),
+            self.gpu.queue(),
+            target.config.format,
+            source_size,
+            rgba,
+            fit,
+            (target.config.width, target.config.height),
+        )?;
+        target.content = Some(Content::Image(image));
+        Ok(())
+    }
+
+    /// Compile `source` and make it the content of `key`.
+    ///
+    /// On failure the previous content is kept, which makes shader hot-reload
+    /// safe: a typo in the file never blanks the desktop.
+    pub fn set_shader(&mut self, key: u64, source: &str) -> Result<(), RenderError> {
+        let target = self
+            .targets
+            .get_mut(&key)
+            .ok_or(RenderError::UnknownTarget(key))?;
+        let shader = ShaderWallpaper::new(self.gpu.device(), target.config.format, source)?;
+        target.content = Some(Content::Shader(shader));
+        Ok(())
+    }
+
+    /// Remove content from a monitor (leaves the last frame on screen).
+    pub fn clear(&mut self, key: u64) {
+        if let Some(target) = self.targets.get_mut(&key) {
+            target.content = None;
+        }
+    }
+
+    /// Resize one surface, e.g. after a display mode change.
+    pub fn resize(&mut self, key: u64, size: (u32, u32)) -> Result<(), RenderError> {
+        let Some(target) = self.targets.get_mut(&key) else {
+            return Err(RenderError::UnknownTarget(key));
+        };
+        if !target.window.is_alive() {
+            // The shell destroyed the window; the daemon rebuilds the surface.
+            return Ok(());
+        }
+        let size = (size.0.max(1), size.1.max(1));
+        target.config.width = size.0;
+        target.config.height = size.1;
+        target.surface.configure(self.gpu.device(), &target.config);
+        if let Some(Content::Image(image)) = &target.content {
+            image.resize(self.gpu.queue(), size);
+        }
+        Ok(())
+    }
+
+    /// Draw one frame for `key`.
+    ///
+    /// Lost or outdated surfaces are reconfigured and the frame is skipped; the
+    /// caller can try again on the next tick.
+    pub fn render(&mut self, key: u64) -> Result<(), RenderError> {
+        let Some(target) = self.targets.get_mut(&key) else {
+            return Err(RenderError::UnknownTarget(key));
+        };
+        let Some(content) = target.content.as_ref() else {
+            return Ok(());
+        };
+        if !target.window.is_alive() {
+            // Explorer destroyed the window with the old shell; configuring or
+            // presenting now would be a wgpu validation error. The daemon sees
+            // the shell restart and rebuilds the surface.
+            return Ok(());
+        }
+
+        let output = match target.surface.get_current_texture() {
+            Ok(output) => output,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                if target.window.is_alive() {
+                    target.surface.configure(self.gpu.device(), &target.config);
+                }
+                return Ok(());
+            }
+            Err(wgpu::SurfaceError::Timeout) => return Ok(()),
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                return Err(RenderError::Surface("surface ran out of memory".to_owned()));
+            }
+            Err(wgpu::SurfaceError::Other) => return Ok(()),
+        };
+        let view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let size = (target.config.width, target.config.height);
+        match content {
+            Content::Image(image) => {
+                image.draw(self.gpu.device(), self.gpu.queue(), &view);
+            }
+            Content::Shader(shader) => {
+                shader.draw(
+                    self.gpu.device(),
+                    self.gpu.queue(),
+                    &view,
+                    self.started.elapsed().as_secs_f32(),
+                    size,
+                );
+            }
+        }
+        output.present();
+        Ok(())
+    }
+
+    /// Draw every target that has content.
+    pub fn render_all(&mut self) {
+        let keys: Vec<u64> = self.targets.keys().copied().collect();
+        for key in keys {
+            if let Err(error) = self.render(key) {
+                tracing::warn!(key, %error, "failed to render a monitor");
+            }
+        }
+    }
+}
+
+/// Reconfigure every target on the current device and drop its content.
+///
+/// Content holds textures and pipelines created with the previous device, so
+/// it must be rebuilt after [`Gpu::rebind`].
+fn reset_targets(gpu: &Gpu, targets: &mut BTreeMap<u64, Target>) {
+    for target in targets.values_mut() {
+        match configure_surface(
+            gpu.adapter(),
+            &target.surface,
+            (target.config.width, target.config.height),
+        ) {
+            Ok(config) => {
+                target.surface.configure(gpu.device(), &config);
+                target.config = config;
+            }
+            Err(error) => tracing::warn!(%error, "failed to reconfigure a GPU surface"),
+        }
+        target.content = None;
+    }
+}
+
+fn configure_surface(
+    adapter: &wgpu::Adapter,
+    surface: &wgpu::Surface<'static>,
+    size: (u32, u32),
+) -> Result<wgpu::SurfaceConfiguration, RenderError> {
+    let capabilities = surface.get_capabilities(adapter);
+    if capabilities.formats.is_empty() {
+        return Err(RenderError::Surface(
+            "surface advertises no texture formats".to_owned(),
+        ));
+    }
+    let format = preferred_format(&capabilities.formats);
+    Ok(wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: size.0.max(1),
+        height: size.1.max(1),
+        present_mode: wgpu::PresentMode::AutoVsync,
+        alpha_mode: capabilities
+            .alpha_modes
+            .first()
+            .copied()
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto),
+        view_formats: Vec::new(),
+        desired_maximum_frame_latency: 2,
+    })
+}

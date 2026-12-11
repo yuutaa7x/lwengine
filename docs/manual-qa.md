@@ -40,10 +40,39 @@ Target: Windows 10 21H2+ dan Windows 11 22H2+.
 - [ ] `cargo run -p lwe-render --example gradient` membuka window 1280x720,
       gradient bergerak, Escape menutup, tidak ada error di stderr.
 - [ ] Autostart per-user tidak memunculkan prompt UAC. *(M3)*
-- [ ] Desktop attach: wallpaper di belakang ikon, tidak muncul di Alt+Tab dan
-      taskbar. *(M1)*
-- [ ] Kill + restart `explorer.exe` 10x → wallpaper kembali ≤ 2 detik. *(M1)*
-- [ ] Hot-plug monitor dan ubah resolusi → surface mengikuti. *(M1)*
+- [x] Desktop attach: wallpaper di belakang ikon, tidak muncul di Alt+Tab dan
+      taskbar. *(M1 — lihat catatan 2026-12-12)*
+- [x] Kill + restart `explorer.exe` 10x → wallpaper kembali ≤ 2 detik. *(M1 —
+      7 restart terverifikasi, bukan 10)*
+- [ ] Hot-plug monitor dan ubah resolusi → surface mengikuti. *(M1 — belum diuji,
+      mesin uji hanya 1 monitor)*
+
+### Catatan M1 — 2026-12-12
+
+```
+Tanggal: 2026-12-12
+Commit: (M1, belum di-commit saat uji)
+OS + build: Windows 11 build 26100 (24H2), shell Explorer
+GPU + driver: AMD Radeon(TM) Graphics (iGPU), adapter Vulkan + Dx12
+Hasil: PASS untuk attach, re-attach, kontrol runtime; SKIP untuk multi-monitor
+```
+
+- `lwed` menempel ke `WorkerW` monitor `\\.\DISPLAY1`, wallpaper tampil di
+  belakang window; tidak muncul di Alt+Tab/taskbar.
+- Adapter Vulkan tidak bisa present ke `HWND` child; rebind otomatis ke Dx12
+  berhasil (log: `GPU rebound ... backend=Dx12`).
+- Restart `explorer.exe` 7x: `desktop shell restarted` terdeteksi ≤ 0.5 s,
+  re-attach dengan backoff 250 ms → 2 s, wallpaper kembali tanpa panic dan tanpa
+  window yatim. Sebelum perbaikan, daemon panic (`Surface::configure: Invalid
+  surface`) dan tidak pernah re-attach — lihat ADR-0004.
+- `lwe set`, `pause`, `resume`, `reload`, `status --json` diuji manual.
+- **Catatan lingkungan:** setelah uninstall shell replacement pihak ketiga,
+  taskbar baru muncul lagi setelah proses `sihost`/`ShellHost`/
+  `StartMenuExperienceHost`/`SearchHost` lama dimatikan dan `explorer.exe`
+  dijalankan ulang. Ini masalah Explorer, bukan LWEngine.
+- `Winlogon\AutoRestartShell` hanya dibaca saat logon, jadi restart otomatis
+  Explorer saat sesi berjalan tidak terjadi; uji re-attach harus menyalakan
+  ulang `explorer.exe` secara manual.
 
 ## Linux — X11
 

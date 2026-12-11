@@ -10,13 +10,35 @@ authors.workspace = true
 
 [dependencies]
 lwe-core.workspace = true
+raw-window-handle.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+
+# Windows-only backend. `windows` is not built on other hosts.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
-default = ["backend-headless"]
+default = ["backend-headless", "backend-win32"]
 # In-memory backend used by tests and benchmarks. No OS window is created.
 backend-headless = []
-# Real backends land with their milestones (M1: win32, M4: x11, M5: wayland).
+# Real Windows desktop backend (M1). Windows hosts only.
+backend-win32 = ["dep:windows"]
+# Remaining real backends land with their milestones (M4: x11, M5: wayland).
 
-[lints]
-workspace = true
+# INV-1: this is the only crate allowed to use `unsafe`, because it wraps the
+# OS windowing API. Every block carries a SAFETY comment.
+# The workspace lint table cannot be overridden, so it is restated here.
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+all = "warn"

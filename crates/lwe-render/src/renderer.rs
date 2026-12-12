@@ -75,26 +75,32 @@ impl Renderer {
             }
         }
 
-        let compatible = surfaces.first().map(|(_, _, surface)| surface);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: compatible,
-        }))
-        .ok_or_else(|| {
-            RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
-        })?;
-
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("lwengine"),
-                ..Default::default()
-            },
-            None,
-        ))
-        .map_err(|error| RenderError::Device(error.to_string()))?;
-
-        let gpu = Gpu::from_parts(instance, adapter, device, queue);
+        // Defer adapter/device creation until a surface exists, so a daemon
+        // started with no windows (the common case) never creates a device that
+        // has to be thrown away later. Surfaces passed in here are configured
+        // eagerly from a freshly created device.
+        let gpu = if surfaces.is_empty() {
+            Gpu::with_instance(instance)
+        } else {
+            let compatible = surfaces.first().map(|(_, _, surface)| surface);
+            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: compatible,
+            }))
+            .ok_or_else(|| {
+                RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
+            })?;
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("lwengine"),
+                    ..Default::default()
+                },
+                None,
+            ))
+            .map_err(|error| RenderError::Device(error.to_string()))?;
+            Gpu::from_parts(instance, adapter, device, queue)
+        };
         let mut targets = BTreeMap::new();
         for (key, window, surface) in surfaces {
             match configure_surface(gpu.adapter(), &surface, window.size()) {

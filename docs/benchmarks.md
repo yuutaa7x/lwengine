@@ -110,12 +110,13 @@ Metode: `lwed` dijalankan 12 detik, lalu `WorkingSet64` dibaca tiap detik selama
 | Gambar statis 1920x1080 | 186.9 MB | tidak bergerak selama 25 detik |
 | Video 1080p30 | 196.6–196.8 MB | tidak naik selama 20 detik |
 
-Artinya sekitar 187 MB sudah dipakai sebelum konten apa pun dirender. Investigasi
-lazy GPU init (device dibuat hanya saat `attach`, dari surface yang ada) menghapus
-rebind dan device probe yang dibuang, tetapi RSS tetap ~187 MB — jadi angka ini
-adalah baseline satu device DX12 pada driver ini, bukan kebocoran. Target NFR-4
-(≤150 MB) tidak tercapai pada perangkat ini; kemungkinan butuh backend lain
-(Vulkan) atau pengurangan fitur, belum diselidiki.
+Artinya sekitar 187 MB sudah dipakai sebelum konten apa pun dirender. Investigasi lazy GPU init (device dibuat hanya saat `attach`, dari surface yang
+ada) menghapus rebind dan device probe yang dibuang, tetapi RSS tetap ~185 MB.
+Uji backend Vulkan menunjukkan adapter Vulkan ada tetapi tidak bisa present
+(downlevel) dan rebind ke DX12 tetap terjadi, jadi RSS tetap ~185 MB. Angka ini
+adalah baseline satu device DX12 pada driver AMD ini, bukan kebocoran. Target
+NFR-4 (≤150 MB) tidak tercapai pada perangkat ini; butuh backend lain yang
+benar-benar present-capable (mis. Vulkan yang lebih baru) atau revisi target.
 
 ## Baseline per platform (diisi saat M1/M2)
 

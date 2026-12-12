@@ -1,12 +1,14 @@
 //! Frame sources for wallpapers.
 //!
-//! M1 decodes still images ([`image`]); the video decoder and the worker
-//! pipeline land in M2. Sources run on worker threads and hand frames to the
-//! render thread through a bounded channel (see INV-5 in `AGENTS.md`).
+//! Still images are decoded in-process ([`image`]); video is decoded by a local
+//! `ffmpeg` child process ([`video`]). Both hand frames to the render thread as
+//! tightly packed RGBA8, downscaled to the configured maximum height (FR-2.9).
+//! Decoding never runs on the render thread (INV-5).
 
 use std::time::Duration;
 
 pub mod image;
+pub mod video;
 
 /// One decoded frame in tightly packed RGBA8.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +83,8 @@ pub enum MediaError {
     Unsupported(String),
     #[error("decode failed: {0}")]
     Decode(String),
+    #[error("external tool unavailable: {0}")]
+    Tool(String),
 }
 
 #[cfg(test)]

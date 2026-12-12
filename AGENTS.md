@@ -10,18 +10,21 @@ Read order: this file → `docs/PRD.md` (requirements, IDs) → `docs/ROADMAP.md
 
 A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Two binaries: `lwed` (daemon, owns displays and render loop) and `lwe` (CLI client, talks over local IPC). A GUI is planned, not present.
 
-**Current state: M1 complete on Windows.** The workspace builds and runs:
-config, logging, path resolution, IPC (named pipe / Unix socket), CLI, `doctor`,
-and two platform backends — `win32` (wallpaper window parented to the desktop
-`WorkerW`) and `headless`. On Windows `lwed` renders an image or a WGSL shader
-behind the desktop icons and re-attaches after an `explorer.exe` restart. Design
-rationale is in ADR-0004.
+**Current state: M2 in progress.** The workspace builds and runs: config,
+logging, path resolution, IPC (named pipe / Unix socket), CLI, `doctor`, and two
+platform backends — `win32` (wallpaper window parented to the desktop shell) and
+`headless`. On Windows `lwed` renders an image, a video, or a WGSL shader behind
+the desktop icons, re-attaches after an `explorer.exe` restart, and downscales
+content to `[media] max_height`. Design rationale is in ADR-0004 (attachment) and
+ADR-0005 (video).
 
 Known gaps (do not report these as new bugs):
 
 - Linux is still `headless`; x11/wayland backends are M4/M5.
-- Video wallpapers are not implemented (M2); `video:` sources fail with a clear
-  error.
+- Video decodes through an external `ffmpeg`/`ffprobe` process (ADR-0005): no
+  hardware decode, no library watcher, and `lwe library` is still missing.
+- Playback CPU misses the M2 target (~77% of one core for 1080p30, measured on an
+  integrated GPU).
 - AVIF is not decoded; PNG, JPEG, and WebP are.
 - DPI awareness V2 is set at runtime, not via manifest (M3).
 - Multi-monitor and mixed-DPI setups are untested — only a single-monitor machine

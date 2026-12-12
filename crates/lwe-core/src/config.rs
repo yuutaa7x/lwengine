@@ -14,6 +14,11 @@ use std::str::FromStr;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// Smallest accepted `[media] max_height`; below this content is unusable.
+pub const MIN_MEDIA_HEIGHT: u32 = 240;
+/// Largest accepted `[media] max_height`, matching 8K displays.
+pub const MAX_MEDIA_HEIGHT: u32 = 8192;
+
 /// How a wallpaper is scaled to a monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -185,6 +190,18 @@ impl Default for General {
     }
 }
 
+/// Media decoding settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Media {
+    /// Upper bound for decoded content height, in pixels (FR-2.9).
+    ///
+    /// `0` means "as tall as the monitor": a 4K video on a 1080p screen is
+    /// decoded at 1080p instead of full size. Set a smaller value to save more
+    /// resources, or a larger one to keep detail on high-DPI screens.
+    pub max_height: u32,
+}
+
 /// Per-monitor overrides. Every field is optional so `[default]` can be sparse.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -198,6 +215,7 @@ pub struct MonitorConfig {
 #[serde(default)]
 pub struct Config {
     pub general: General,
+    pub media: Media,
     /// Keyed by stable monitor ID (see [`crate::monitor::MonitorId`]).
     #[serde(rename = "monitor")]
     pub monitors: BTreeMap<String, MonitorConfig>,
@@ -235,6 +253,17 @@ impl Config {
             return Err(ConfigError::Invalid {
                 field: "general.fps_cap".to_owned(),
                 reason: format!("must be between 1 and 240, got {}", self.general.fps_cap),
+            });
+        }
+        if self.media.max_height != 0
+            && !(MIN_MEDIA_HEIGHT..=MAX_MEDIA_HEIGHT).contains(&self.media.max_height)
+        {
+            return Err(ConfigError::Invalid {
+                field: "media.max_height".to_owned(),
+                reason: format!(
+                    "must be 0 (follow the monitor) or between {MIN_MEDIA_HEIGHT} and {MAX_MEDIA_HEIGHT}, got {}",
+                    self.media.max_height
+                ),
             });
         }
         if self.general.pause_on_battery_below > 100 {
@@ -466,6 +495,37 @@ wallpaper = "hologram:x.bin"
         let config: Config = toml::from_str("[general]\nfps_cap = 0\n").expect("must parse");
         let error = config.validate().expect_err("fps_cap 0 must be rejected");
         assert!(error.to_string().contains("general.fps_cap"));
+    }
+
+    #[test]
+    fn media_max_height_defaults_to_following_the_monitor() {
+        let config = Config::default();
+        assert_eq!(config.media.max_height, 0);
+    }
+
+    #[test]
+    fn media_max_height_accepts_zero_and_in_range() {
+        for value in [0, MIN_MEDIA_HEIGHT, 720, 2160, MAX_MEDIA_HEIGHT] {
+            let config: Config =
+                toml::from_str(&format!("[media]\nmax_height = {value}\n")).expect("must parse");
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("{value} must be accepted: {error}"));
+        }
+    }
+
+    #[test]
+    fn media_max_height_rejects_tiny_values() {
+        let config: Config = toml::from_str("[media]\nmax_height = 100\n").expect("must parse");
+        let error = config.validate().expect_err("100 must be rejected");
+        assert!(error.to_string().contains("media.max_height"));
+    }
+
+    #[test]
+    fn media_max_height_rejects_absurd_values() {
+        let config: Config = toml::from_str("[media]\nmax_height = 99999\n").expect("must parse");
+        let error = config.validate().expect_err("99999 must be rejected");
+        assert!(error.to_string().contains("media.max_height"));
     }
 
     #[test]

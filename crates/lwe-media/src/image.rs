@@ -14,8 +14,14 @@ use crate::{Frame, FrameSource, MediaError, SourceInfo};
 /// the default build.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
-/// Decode an image file into an RGBA8 frame.
+/// Decode an image file into an RGBA8 frame at its native size.
 pub fn load_image(path: &Path) -> Result<Frame, MediaError> {
+    load_image_capped(path, 0)
+}
+
+/// Decode an image, downscaling so its height never exceeds `max_height`
+/// (FR-2.9). `0` keeps the native size; content is never upscaled.
+pub fn load_image_capped(path: &Path, max_height: u32) -> Result<Frame, MediaError> {
     let reader = ::image::ImageReader::open(path)
         .map_err(|error| MediaError::Decode(format!("opening {}: {error}", path.display())))?
         .with_guessed_format()
@@ -23,8 +29,19 @@ pub fn load_image(path: &Path) -> Result<Frame, MediaError> {
     let decoded = reader
         .decode()
         .map_err(|error| MediaError::Decode(format!("decoding {}: {error}", path.display())))?;
-    let rgba = decoded.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    let mut rgba = decoded.to_rgba8();
+    let (mut width, mut height) = rgba.dimensions();
+    if max_height > 0 && height > max_height {
+        let scale = f64::from(max_height) / f64::from(height);
+        width = ((f64::from(width) * scale).round() as u32).max(1);
+        height = max_height.max(1);
+        rgba = ::image::imageops::resize(
+            &rgba,
+            width,
+            height,
+            ::image::imageops::FilterType::Lanczos3,
+        );
+    }
     Frame::new(width, height, rgba.into_raw(), Duration::ZERO)
 }
 
@@ -102,6 +119,27 @@ mod tests {
         assert_eq!(source.describe().kind, "image");
         assert!(source.next_frame().expect("must decode").is_some());
         assert!(source.next_frame().expect("must end").is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn caps_height_of_large_images() {
+        let path = temp_png("capped", 40, 30);
+        let frame = load_image_capped(&path, 10).expect("must decode");
+        assert_eq!(frame.height, 10);
+        assert!(frame.width <= 14, "unexpected width {}", frame.width);
+        assert_eq!(
+            frame.rgba.len(),
+            frame.width as usize * frame.height as usize * 4
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn never_upscales_small_images() {
+        let path = temp_png("small", 4, 3);
+        let frame = load_image_capped(&path, 1080).expect("must decode");
+        assert_eq!((frame.width, frame.height), (4, 3));
         let _ = std::fs::remove_file(path);
     }
 

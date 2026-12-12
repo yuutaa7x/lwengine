@@ -9,6 +9,13 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ### Added
 
+- Video wallpapers (M2, first slice): `lwe set video:<file>` plays MP4/MOV/WebM
+  via a local `ffmpeg` process, loops seamlessly, and paces frames by timestamp.
+- Auto-downscale (FR-2.9): `[media] max_height` caps decoded height for video and
+  images. `0` (default) follows the monitor, so a 4K file on a 1080p screen is
+  decoded at 1080p. A 720 cap roughly halved CPU in testing.
+- ADR-0005 documents why decoding runs through a subprocess instead of linking
+  FFmpeg.
 - Windows desktop attachment (M1): the `win32` backend parents a child window to
   the `WorkerW` behind `SHELLDLL_DefView`, so the wallpaper renders behind the
   desktop icons without appearing in Alt+Tab or the taskbar.
@@ -22,6 +29,12 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ### Fixed
 
+- The wallpaper window is inserted directly below `SHELLDLL_DefView` instead of
+  the bottom of `Progman`'s z-order. On Windows 11 the desktop wallpaper is
+  painted by a full-size `WorkerW` sibling, so the old placement left our window
+  invisible behind it.
+- Surface contents are only redrawn when they change (or for shaders), instead
+  of presenting every monitor at `fps_cap` even when nothing moved.
 - The renderer rebinds to an adapter that can present to the wallpaper window
   when the first adapter (Vulkan) cannot, then re-uploads cached content.
 - A destroyed wallpaper window no longer panics the render thread; surfaces are
@@ -32,6 +45,7 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 ### Known gaps
 
 - AVIF images are not decoded yet.
-- Video wallpapers and the media worker pipeline are M2.
+- Video needs `ffmpeg`/`ffprobe` on `PATH`; hardware decode, the library watcher,
+  and `lwe library` commands are still M2.
 - Multi-monitor and mixed-DPI setups are untested.
 - Linux (x11, wayland) still uses the headless backend.

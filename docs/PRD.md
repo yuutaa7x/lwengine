@@ -102,6 +102,7 @@ Prioritas: **P0** = wajib untuk v1.0, **P1** = target v1.0 jika jadwal memungkin
 | FR-2.6 | Wallpaper web (HTML/CSS/JS) via WebView2 (Windows) dan WebKitGTK (Linux), offscreen render. | P2 |
 | FR-2.7 | Audio-out untuk video (default mute). | P2 |
 | FR-2.8 | Audio-reactive shader (FFT dari output/line-in). | P2 |
+| FR-2.9 | Auto-downscale: sumber gambar/video di-scale ke tinggi maksimum `[media] max_height` (default `0` = setinggi monitor, tidak pernah lebih kecil dari 240p). Video 4K di monitor 1080p hanya didecode/diupload sebesar yang tampil. | P0 |
 
 ### 5.3 Renderer (FR-3)
 

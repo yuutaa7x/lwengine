@@ -34,6 +34,8 @@ struct Target {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     content: Option<Content>,
+    /// Set when the content changed and the surface must be redrawn.
+    dirty: bool,
     /// Kept to check whether the desktop shell destroyed the window.
     window: Arc<dyn NativeWindow>,
 }
@@ -98,6 +100,7 @@ impl Renderer {
                             surface,
                             config,
                             content: None,
+                            dirty: true,
                             window,
                         },
                     );
@@ -155,6 +158,7 @@ impl Renderer {
                 surface,
                 config,
                 content: None,
+                dirty: true,
                 window,
             },
         );
@@ -213,7 +217,32 @@ impl Renderer {
             (target.config.width, target.config.height),
         )?;
         target.content = Some(Content::Image(image));
+        target.dirty = true;
         Ok(())
+    }
+
+    /// Upload a new frame, reusing the existing texture when the size matches.
+    ///
+    /// Video playback goes through here: one write per frame, no texture or
+    /// bind-group churn.
+    pub fn update_image(
+        &mut self,
+        key: u64,
+        source_size: (u32, u32),
+        rgba: &[u8],
+        fit: Fit,
+    ) -> Result<(), RenderError> {
+        let target = self
+            .targets
+            .get_mut(&key)
+            .ok_or(RenderError::UnknownTarget(key))?;
+        if let Some(Content::Image(image)) = target.content.as_mut() {
+            if image.fit == fit && image.update(self.gpu.queue(), source_size, rgba) {
+                target.dirty = true;
+                return Ok(());
+            }
+        }
+        self.set_image(key, source_size, rgba, fit)
     }
 
     /// Compile `source` and make it the content of `key`.
@@ -227,6 +256,7 @@ impl Renderer {
             .ok_or(RenderError::UnknownTarget(key))?;
         let shader = ShaderWallpaper::new(self.gpu.device(), target.config.format, source)?;
         target.content = Some(Content::Shader(shader));
+        target.dirty = true;
         Ok(())
     }
 
@@ -250,6 +280,7 @@ impl Renderer {
         target.config.width = size.0;
         target.config.height = size.1;
         target.surface.configure(self.gpu.device(), &target.config);
+        target.dirty = true;
         if let Some(Content::Image(image)) = &target.content {
             image.resize(self.gpu.queue(), size);
         }
@@ -313,8 +344,18 @@ impl Renderer {
 
     /// Draw every target that has content.
     pub fn render_all(&mut self) {
-        let keys: Vec<u64> = self.targets.keys().copied().collect();
+        let keys: Vec<u64> = self
+            .targets
+            .iter()
+            .filter(|(_, target)| {
+                target.dirty || target.content.as_ref().is_some_and(Content::is_animated)
+            })
+            .map(|(key, _)| *key)
+            .collect();
         for key in keys {
+            if let Some(target) = self.targets.get_mut(&key) {
+                target.dirty = false;
+            }
             if let Err(error) = self.render(key) {
                 tracing::warn!(key, %error, "failed to render a monitor");
             }

@@ -728,14 +728,33 @@ fn place_window(hwnd: HWND, parent: HWND, rect: RECT) {
     let width = (rect.right - rect.left).max(1);
     let height = (rect.bottom - rect.top).max(1);
 
-    // Put the window at the bottom of the shell's z-order so icons stay on top.
-    let bottom = HWND(std::ptr::dangling_mut::<c_void>());
-    // SAFETY: `hwnd` is a live wallpaper window; `bottom` is the documented
-    // `HWND_BOTTOM` sentinel.
+    // Sit directly below the icon layer, not at the bottom of the z-order.
+    //
+    // Windows 11 keeps `SHELLDLL_DefView` under `Progman` and paints the user's
+    // wallpaper in a full-size `WorkerW` sibling. Moving to `HWND_BOTTOM` puts
+    // us *under* that WorkerW, which is opaque, so the desktop keeps showing the
+    // old wallpaper. Inserting right after `SHELLDLL_DefView` keeps us above the
+    // wallpaper painter and below the icons.
+    let class = wide("SHELLDLL_DefView");
+    // SAFETY: `parent` is a live shell window; a missing child yields an error.
+    let anchor = unsafe {
+        FindWindowExW(
+            Some(parent),
+            None,
+            PCWSTR::from_raw(class.as_ptr()),
+            PCWSTR::null(),
+        )
+    };
+    let insert_after = match anchor {
+        Ok(view) if !view.is_invalid() => Some(view),
+        _ => Some(HWND(std::ptr::dangling_mut::<c_void>())), // HWND_BOTTOM
+    };
+    // SAFETY: `hwnd` is a live wallpaper window; `insert_after` is either the
+    // icon view or the documented `HWND_BOTTOM` sentinel.
     let result = unsafe {
         SetWindowPos(
             hwnd,
-            Some(bottom),
+            insert_after,
             x,
             y,
             width,

@@ -311,6 +311,11 @@ pause_on_fullscreen = true
 pause_on_battery_below = 20
 library = ["~/Pictures/Wallpapers"]
 
+[media]
+# Tinggi maksimum hasil decode untuk gambar & video.
+# 0 = setinggi monitor; 720 = hemat resource; isi manual kalau perlu.
+max_height = 0
+
 # ID monitor stabil: hash EDID + connector, bukan index.
 [monitor."DEL41A2:0x0A1B"]
 wallpaper = "video:aurora.mp4"
@@ -328,6 +333,7 @@ Aturan kompatibilitas:
 
 - Field yang tidak dikenal **tidak** membuat daemon gagal start (aman untuk versi lama/maju).
 - Nilai yang tidak valid gagal dengan pesan yang menyebut path-nya, mis. `monitor."DEL41A2:0x0A1B".fit`.
+- Video didecode lewat proses `ffmpeg`/`ffprobe` di `PATH` (lihat ADR-0005). Tanpa FFmpeg, `image:` dan `shader:` tetap jalan; `video:` gagal dengan pesan yang jelas.
 - Perubahan config di-reload otomatis; perubahan yang butuh restart dilaporkan eksplisit.
 
 ---
@@ -336,17 +342,17 @@ Aturan kompatibilitas:
 
 Ringkasan; detail exit criteria per milestone di [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
-| Milestone | Fokus | Durasi | Status |
-| --- | --- | --- | --- |
-| **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | 2 minggu | ✅ Selesai |
-| **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | 3 minggu | ✅ Selesai (multi-monitor & AVIF belum diuji) |
-| **M2** | Media pipeline: video, HW decode, frame pacing, library watcher | 3 minggu | Belum mulai |
-| **M3** | Windows beta: power rules, autostart, installer, tray | 2 minggu | Belum mulai |
-| **M4** | Linux X11: desktop window, EWMH, `.deb` + AppImage | 2 minggu | Belum mulai |
-| **M5** | Linux Wayland: layer-shell, prototipe GNOME/KDE | 3 minggu | Belum mulai |
-| **M6** | Hardening, benchmark, dokumentasi, rilis **v1.0** | 3 minggu | Belum mulai |
+| Milestone | Fokus | Status |
+| --- | --- | --- |
+| **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | ✅ Selesai |
+| **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | ✅ Selesai (multi-monitor & AVIF belum diuji) |
+| **M2** | Media pipeline: video, HW decode, frame pacing, auto-downscale, library watcher | 🚧 Berjalan |
+| **M3** | Windows beta: power rules, autostart, installer, tray | Belum mulai |
+| **M4** | Linux X11: desktop window, EWMH, `.deb` + AppImage | Belum mulai |
+| **M5** | Linux Wayland: layer-shell, prototipe GNOME/KDE | Belum mulai |
+| **M6** | Hardening, benchmark, dokumentasi, rilis **v1.0** | Belum mulai |
 
-Total ±18 minggu kerja (≈5 bulan kalender dengan buffer untuk 1–2 engineer).
+Urutan milestone ditentukan exit criteria, bukan target tanggal.
 
 ---
 

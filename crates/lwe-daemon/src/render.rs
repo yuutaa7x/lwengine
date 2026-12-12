@@ -14,16 +14,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use lwe_core::assignment;
 use lwe_core::config::{Config, Fit, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
 use lwe_core::resolve::resolve_locator;
-use lwe_media::image::load_image;
-use lwe_platform::{DisplayBackend, DisplayEvent, SurfaceHandle};
+use lwe_media::Frame;
+use lwe_media::image::load_image_capped;
+use lwe_media::video::{self, VideoDecoder, VideoInfo};
+use lwe_platform::{DisplayBackend, DisplayEvent, MonitorInfo, SurfaceHandle};
 use lwe_render::{Renderer, builtin_shader};
 
 /// A wallpaper decoded and ready for the GPU.
@@ -39,6 +43,8 @@ pub enum Loaded {
         /// Source file, when the shader came from disk (needed for hot-reload).
         path: Option<PathBuf>,
     },
+    /// A video is described by its probe result; frames stream in later.
+    Video { path: PathBuf, info: VideoInfo },
 }
 
 /// Work items for the loader thread.
@@ -49,6 +55,8 @@ pub struct LoadJob {
     pub fit: Fit,
     pub library: Vec<PathBuf>,
     pub config_dir: PathBuf,
+    /// Effective `[media] max_height` for this monitor (FR-2.9).
+    pub max_height: u32,
 }
 
 /// Messages handled by the render thread.
@@ -136,16 +144,120 @@ fn load(job: &LoadJob) -> Result<Loaded, String> {
         WallpaperSource::Image => {
             let path = resolve_locator(&job.spec, &job.library, &job.config_dir)
                 .map_err(|error| error.to_string())?;
-            let frame = load_image(&path).map_err(|error| error.to_string())?;
+            let frame =
+                load_image_capped(&path, job.max_height).map_err(|error| error.to_string())?;
             Ok(Loaded::Image {
                 width: frame.width,
                 height: frame.height,
                 rgba: frame.rgba,
             })
         }
-        WallpaperSource::Video => Err(
-            "video wallpapers are not implemented until M2; use `image:` or `shader:`".to_owned(),
-        ),
+        WallpaperSource::Video => {
+            let path = resolve_locator(&job.spec, &job.library, &job.config_dir)
+                .map_err(|error| error.to_string())?;
+            let info = video::probe(&path, job.max_height).map_err(|error| error.to_string())?;
+            Ok(Loaded::Video { path, info })
+        }
+    }
+}
+
+/// Effective decode cap: the configured value, or the monitor height for `0`.
+fn media_cap(config: &Config, monitor: &MonitorInfo) -> u32 {
+    if config.media.max_height == 0 {
+        monitor.size_px.1.max(1)
+    } else {
+        config.media.max_height
+    }
+}
+
+/// One monitor's video: a worker that decodes, and the pacing state.
+struct VideoPlayback {
+    frames: Option<Receiver<Frame>>,
+    /// Frame buffers handed back to the worker after upload (no per-frame alloc).
+    recycle: Sender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    interval: Duration,
+    next_due: Instant,
+}
+
+impl VideoPlayback {
+    /// Start (or restart) decoding `path` on a worker thread.
+    fn spawn(monitor: &MonitorId, path: PathBuf, info: VideoInfo) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<Frame>(2);
+        let (recycle, recycled) = mpsc::channel::<Vec<u8>>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_monitor = monitor.clone();
+        let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
+        let worker = std::thread::Builder::new()
+            .name(format!("lwe-video-{monitor}"))
+            .spawn(move || {
+                let mut pool: Vec<Vec<u8>> = Vec::new();
+                while !worker_stop.load(Ordering::Relaxed) {
+                    let mut decoder = match VideoDecoder::open(&path, &info) {
+                        Ok(decoder) => decoder,
+                        Err(error) => {
+                            tracing::warn!(monitor = %worker_monitor, %error, "cannot start video decoder");
+                            return;
+                        }
+                    };
+                    loop {
+                        if worker_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        while let Ok(buffer) = recycled.try_recv() {
+                            if pool.len() < 4 {
+                                pool.push(buffer);
+                            }
+                        }
+                        match decoder.next_frame_with(pool.pop()) {
+                            // A full channel paces decoding to playback speed.
+                            Ok(Some(frame)) => {
+                                if sender.send(frame).is_err() {
+                                    return;
+                                }
+                            }
+                            // End of stream: reopen for a seamless loop.
+                            Ok(None) => break,
+                            Err(error) => {
+                                tracing::warn!(monitor = %worker_monitor, %error, "video decode failed");
+                                return;
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("the video worker thread must start");
+        Self {
+            frames: Some(receiver),
+            recycle,
+            stop,
+            worker: Some(worker),
+            interval: Duration::from_secs_f64(1.0 / fps),
+            next_due: Instant::now(),
+        }
+    }
+
+    /// Newest decoded frame, discarding older backlog.
+    fn drain_latest(&self) -> Option<Frame> {
+        let receiver = self.frames.as_ref()?;
+        let mut latest = None;
+        while let Ok(frame) = receiver.try_recv() {
+            latest = Some(frame);
+        }
+        latest
+    }
+}
+
+impl Drop for VideoPlayback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Dropping the receiver unblocks a worker waiting to send.
+        self.frames.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -175,6 +287,7 @@ pub fn run(
         snapshot,
         attached: BTreeMap::new(),
         cache: HashMap::new(),
+        videos: HashMap::new(),
         shader_files: HashMap::new(),
         paused: false,
         last_hot_reload: Instant::now(),
@@ -200,6 +313,7 @@ pub fn run(
 
         state.poll_platform();
         state.retry_attach();
+        state.tick_videos();
         if !state.paused {
             state.renderer.render_all();
         }
@@ -247,6 +361,7 @@ struct State {
     snapshot: Arc<Mutex<Snapshot>>,
     attached: BTreeMap<MonitorId, SurfaceHandle>,
     cache: HashMap<MonitorId, Cached>,
+    videos: HashMap<MonitorId, VideoPlayback>,
     shader_files: HashMap<MonitorId, (PathBuf, SystemTime)>,
     paused: bool,
     last_hot_reload: Instant,
@@ -282,6 +397,15 @@ impl State {
             } => {
                 let loaded = Arc::new(loaded);
                 for monitor in targets {
+                    // Any new content replaces a running video.
+                    self.videos.remove(&monitor);
+                    if let Loaded::Video { path, info } = loaded.as_ref() {
+                        self.videos.insert(
+                            monitor.clone(),
+                            VideoPlayback::spawn(&monitor, path.clone(), info.clone()),
+                        );
+                        tracing::info!(monitor = %monitor, size = ?(info.width, info.height), fps = info.fps, "video started");
+                    }
                     if let Loaded::Shader {
                         path: Some(path), ..
                     } = loaded.as_ref()
@@ -346,6 +470,7 @@ impl State {
                     }
                     self.shader_files.remove(&monitor.id);
                 }
+                self.videos.remove(&monitor.id);
                 continue;
             };
 
@@ -362,6 +487,7 @@ impl State {
                 fit: assignment.fit,
                 library: self.config.general.library.clone(),
                 config_dir: self.config_dir.clone(),
+                max_height: media_cap(&self.config, &monitor),
             };
             if self.loads.send(job).is_err() {
                 tracing::warn!("loader thread stopped; cannot apply wallpapers");
@@ -393,6 +519,7 @@ impl State {
                         let _ = self.backend.destroy_surface(handle);
                     }
                     self.cache.remove(&monitor);
+                    self.videos.remove(&monitor);
                     self.shader_files.remove(&monitor);
                 }
                 DisplayEvent::MonitorChanged(monitor) => {
@@ -524,9 +651,66 @@ impl State {
                 .renderer
                 .set_image(handle.0, (*width, *height), rgba, cached.fit),
             Loaded::Shader { source, .. } => self.renderer.set_shader(handle.0, source),
+            // Frames arrive through `tick_videos`; nothing to upload yet.
+            Loaded::Video { .. } => Ok(()),
         };
         if let Err(error) = result {
             tracing::warn!(monitor = %monitor, %error, "failed to apply wallpaper");
+        }
+    }
+
+    /// Upload due video frames, one per monitor per source interval.
+    fn tick_videos(&mut self) {
+        if self.videos.is_empty() {
+            return;
+        }
+        let monitors: Vec<MonitorId> = self.videos.keys().cloned().collect();
+        let mut ready: Vec<(MonitorId, Frame)> = Vec::new();
+        let now = Instant::now();
+        for monitor in monitors {
+            let Some(playback) = self.videos.get_mut(&monitor) else {
+                continue;
+            };
+            if now < playback.next_due {
+                continue;
+            }
+            match playback.drain_latest() {
+                Some(frame) => {
+                    // Stay on schedule; do not accumulate drift after a stall.
+                    playback.next_due += playback.interval;
+                    if playback.next_due < now {
+                        playback.next_due = now + playback.interval;
+                    }
+                    ready.push((monitor, frame));
+                }
+                None => playback.next_due = now + Duration::from_millis(2),
+            }
+        }
+        for (monitor, frame) in ready {
+            let Some(handle) = self.attached.get(&monitor) else {
+                continue;
+            };
+            let fit = self
+                .cache
+                .get(&monitor)
+                .map(|cached| cached.fit)
+                .unwrap_or(Fit::Cover);
+            let Frame {
+                width,
+                height,
+                rgba,
+                ..
+            } = frame;
+            if let Err(error) = self
+                .renderer
+                .update_image(handle.0, (width, height), &rgba, fit)
+            {
+                tracing::warn!(monitor = %monitor, %error, "failed to upload a video frame");
+            }
+            if let Some(playback) = self.videos.get(&monitor) {
+                // Give the buffer back so the decoder does not allocate again.
+                let _ = playback.recycle.send(rgba);
+            }
         }
     }
 
@@ -557,6 +741,8 @@ impl State {
                 fit: cached.fit,
                 library: self.config.general.library.clone(),
                 config_dir: self.config_dir.clone(),
+                // Hot reload only re-reads shader files; the cap is irrelevant.
+                max_height: self.config.media.max_height,
             };
             if self.loads.send(job).is_err() {
                 return;

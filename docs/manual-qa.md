@@ -74,6 +74,26 @@ Hasil: PASS untuk attach, re-attach, kontrol runtime; SKIP untuk multi-monitor
   Explorer saat sesi berjalan tidak terjadi; uji re-attach harus menyalakan
   ulang `explorer.exe` secara manual.
 
+## Windows — video & auto-downscale (M2)
+
+Prasyarat: `ffmpeg` dan `ffprobe` ada di `PATH` (atau set `LWE_FFMPEG` /
+`LWE_FFPROBE`).
+
+- [ ] `lwe set video:<file.mp4> --all` → log `video started ... size=(W, H) fps=...`
+      dan desktop menampilkan video yang bergerak.
+- [ ] Loop: setelah durasi habis, gambar menyambung tanpa layar hitam.
+- [ ] `[media] max_height = 720` di config → log menampilkan tinggi 720 untuk
+      sumber 4K, dan video tetap proporsional (tidak gepeng).
+- [ ] Video tampil **di belakang ikon** tapi **di atas** wallpaper Windows.
+      Cek dengan `Get-ChildItem` z-order: `SHELLDLL_DefView`, lalu window
+      `LWEngineWallpaper`, lalu `WorkerW`. Kalau window kita berada di bawah
+      `WorkerW`, wallpaper Windows akan menutupinya.
+- [ ] Ganti ke wallpaper lain saat video berjalan → proses `ffmpeg` lama berhenti
+      (tidak ada `ffmpeg.exe` yatim di Task Manager).
+- [ ] File rusak/DRM → log `video decode failed`, daemon tetap hidup.
+- [ ] Tanpa FFmpeg: `lwe set video:...` gagal dengan pesan yang menyebut FFmpeg,
+      `image:` dan `shader:` tetap bekerja.
+
 ## Linux — X11
 
 Target: KDE X11, XFCE, i3.

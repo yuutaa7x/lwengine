@@ -168,6 +168,9 @@ pub struct ImageWallpaper {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
     transform: wgpu::Buffer,
+    /// Kept so video frames can be written into the existing texture instead of
+    /// allocating a new one per frame (INV-5).
+    texture: wgpu::Texture,
     pub source_size: (u32, u32),
     pub target_size: (u32, u32),
     pub fit: Fit,
@@ -351,10 +354,49 @@ impl ImageWallpaper {
             pipeline,
             bind_group,
             transform,
+            texture,
             source_size: size,
             target_size,
             fit,
         })
+    }
+
+    /// Overwrite the texture with a new frame of the same size.
+    ///
+    /// Returns `false` when `size` differs from the current source, in which
+    /// case the caller must build a new [`ImageWallpaper`].
+    pub fn update(&self, queue: &wgpu::Queue, size: (u32, u32), rgba: &[u8]) -> bool {
+        if size != self.source_size {
+            return false;
+        }
+        let expected = size
+            .0
+            .checked_mul(size.1)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .map(|bytes| bytes as usize);
+        if expected != Some(rgba.len()) {
+            return false;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.0 * 4),
+                rows_per_image: Some(size.1),
+            },
+            wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
     }
 
     /// Recompute the transform after a resize, keeping the same source.

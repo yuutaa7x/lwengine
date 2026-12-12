@@ -2,19 +2,16 @@
 
 Dokumen ini menerjemahkan [PRD.md](./PRD.md) menjadi milestone yang bisa dieksekusi. Setiap milestone punya **goal**, **deliverable**, **exit criteria** yang terukur, dan **FR coverage**. Requirement ID merujuk ke PRD.
 
-Asumsi kapasitas: **1–2 engineer Rust** (≈ 25–35 jam/orang/minggu), tanpa desainer penuh. Estimasi dalam minggu kerja; tambahkan buffer 15–20% untuk risiko platform.
+Asumsi kapasitas: **1–2 engineer Rust**, tanpa desainer penuh. Urutan milestone tetap; tidak ada target tanggal — yang menentukan selesai adalah **exit criteria**, bukan kalender.
 
 ```
 M0 ──► M1 ──► M2 ──► M3 ──► M4 ──► M5 ──► M6
 fondasi  win     media  beta   x11     wayland v1.0
-(2w)    (3w)     (3w)   (2w)   (2w)    (3w)    (3w)
 ```
-
-Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffer. Tanggal target tidak dijanjikan; gunakan exit criteria, bukan tanggal.
 
 ---
 
-## M0 — Fondasi Workspace (2 minggu) — ✅ selesai
+## M0 — Fondasi Workspace — ✅ selesai
 
 **Goal:** kerangka proyek yang bisa dibangun, diuji, dan di-lint di tiga target, dengan satu dummy backend yang merender warna solid.
 
@@ -40,7 +37,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M1 — Windows Shell Integration (3 minggu) — ✅ selesai
+## M1 — Windows Shell Integration — ✅ selesai
 
 **Goal:** wallpaper benar-benar menempel di belakang ikon desktop, satu window per monitor, tahan explorer restart. Konten: gambar statis + shader sederhana.
 
@@ -76,7 +73,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M2 — Media Pipeline & Video (3 minggu)
+## M2 — Media Pipeline & Video
 
 **Goal:** video jadi konten kelas satu: loop mulus, HW decode, hemat CPU.
 
@@ -85,6 +82,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 - `lwe-media`: demux/decode via `ffmpeg-next`, worker thread, bounded frame channel, drop-oldest policy.
 - Zero-copy upload ke GPU: staging ring buffer, reuse texture, tanpa alokasi per frame.
 - Loop seamless + frame pacing sinkron dengan fps sumber dan `fps_cap`.
+- Auto-downscale: frame video di-scale saat decode ke tinggi maksimum `[media] max_height`; nilai `0` = setinggi monitor, jadi video 4K tidak pernah didecode/diupload penuh ke GPU saat monitor 1080p. Berlaku juga untuk gambar.
 - HW decode: D3D11VA/DXVA2 di Windows (jalur software sebagai fallback).
 - Deteksi dan penanganan file rusak/DRM → fallback wallpaper statis + log jelas.
 - Library watcher (debounce) + index cache di cache dir.
@@ -99,11 +97,17 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 - Ganti wallpaper saat video berjalan → decoder lama berhenti, tidak ada kebocoran handle (verifikasi dengan Process Explorer).
 - File corrupt/DRM tidak membuat daemon crash.
 
-**FR coverage:** FR-1.3, FR-2.2, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
+**Status (2026-12-12):** slice pertama selesai — decode video lewat subprocess
+`ffmpeg` (ADR-0005), loop seamless, pacing per timestamp, auto-downscale
+`[media] max_height` (FR-2.9), dan upload ke tekstur yang dipakai ulang. Belum:
+HW decode, staging ring buffer, library watcher, `lwe library`, bench, serta target
+CPU/RSS di exit criteria (terukur ~77% satu core untuk 1080p30).
+
+**FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 
 ---
 
-## M3 — Windows Beta (2 minggu)
+## M3 — Windows Beta
 
 **Goal:** bisa dipakai orang lain tanpa compile sendiri.
 
@@ -129,7 +133,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M4 — Linux X11 (2 minggu)
+## M4 — Linux X11
 
 **Goal:** paritas fitur di X11.
 
@@ -154,7 +158,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M5 — Linux Wayland (3 minggu)
+## M5 — Linux Wayland
 
 **Goal:** dukungan Wayland untuk compositor wlroots, plus minimal viable GNOME/KDE.
 
@@ -179,7 +183,7 @@ Total: **18 minggu kerja** → realistis **5–5,5 bulan kalender** dengan buffe
 
 ---
 
-## M6 — Hardening & v1.0 (3 minggu)
+## M6 — Hardening & v1.0
 
 **Goal:** kualitas rilis: performa, stabilitas, dokumentasi, paket final.
 

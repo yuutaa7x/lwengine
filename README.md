@@ -315,6 +315,9 @@ library = ["~/Pictures/Wallpapers"]
 # Tinggi maksimum hasil decode untuk gambar & video.
 # 0 = setinggi monitor; 720 = hemat resource; isi manual kalau perlu.
 max_height = 0
+# auto = pakai decode GPU (D3D11VA) bila sumber jauh lebih besar dari output,
+# off  = selalu decode di CPU.
+hw_decode = "auto"
 
 # ID monitor stabil: hash EDID + connector, bukan index.
 [monitor."DEL41A2:0x0A1B"]
@@ -334,6 +337,7 @@ Aturan kompatibilitas:
 - Field yang tidak dikenal **tidak** membuat daemon gagal start (aman untuk versi lama/maju).
 - Nilai yang tidak valid gagal dengan pesan yang menyebut path-nya, mis. `monitor."DEL41A2:0x0A1B".fit`.
 - Video didecode lewat proses `ffmpeg`/`ffprobe` di `PATH` (lihat ADR-0005). Tanpa FFmpeg, `image:` dan `shader:` tetap jalan; `video:` gagal dengan pesan yang jelas.
+- `hw_decode = "auto"` memakai GPU (D3D11VA) hanya saat sumber jauh lebih tinggi dari output, mis. 4K di layar 1080p. Kalau driver atau file tidak mendukung, decode otomatis jatuh ke software.
 - Perubahan config di-reload otomatis; perubahan yang butuh restart dilaporkan eksplisit.
 
 ---

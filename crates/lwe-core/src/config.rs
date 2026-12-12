@@ -190,6 +190,33 @@ impl Default for General {
     }
 }
 
+/// Whether video decoding may use the GPU's decoder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HwDecode {
+    /// Use hardware decoding when the file and GPU support it (default).
+    #[default]
+    Auto,
+    /// Always decode on the CPU.
+    Off,
+}
+
+impl HwDecode {
+    /// Stable lowercase name used in config and CLI output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl fmt::Display for HwDecode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Media decoding settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,6 +227,9 @@ pub struct Media {
     /// decoded at 1080p instead of full size. Set a smaller value to save more
     /// resources, or a larger one to keep detail on high-DPI screens.
     pub max_height: u32,
+    /// Hardware decode policy. `auto` tries the GPU decoder first and falls
+    /// back to software when the file or driver does not support it.
+    pub hw_decode: HwDecode,
 }
 
 /// Per-monitor overrides. Every field is optional so `[default]` can be sparse.
@@ -501,6 +531,16 @@ wallpaper = "hologram:x.bin"
     fn media_max_height_defaults_to_following_the_monitor() {
         let config = Config::default();
         assert_eq!(config.media.max_height, 0);
+        assert_eq!(config.media.hw_decode, HwDecode::Auto);
+    }
+
+    #[test]
+    fn hw_decode_roundtrips_and_rejects_unknown_values() {
+        let config: Config = toml::from_str("[media]\nhw_decode = \"off\"\n").expect("must parse");
+        assert_eq!(config.media.hw_decode, HwDecode::Off);
+        let rendered = config.to_toml().expect("must serialize");
+        assert!(rendered.contains("hw_decode = \"off\""), "{rendered}");
+        assert!(toml::from_str::<Config>("[media]\nhw_decode = \"cuda\"\n").is_err());
     }
 
     #[test]

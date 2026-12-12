@@ -52,23 +52,43 @@ Bad:
   with an actionable error ("install FFmpeg and put it on PATH…") while images
   and shaders keep working.
 - One extra copy per frame (kernel pipe → user buffer) versus in-process decode.
-- Hardware decode is not used yet; CPU cost is higher than a DXVA path would be.
+- Hardware decode still pays a download to system memory, so it is only used
+  when the source is much larger than the output (see below).
 - A misbehaving `ffmpeg` binary is another process we must kill on shutdown; the
   decoder kills and reaps the child in `Drop`.
 
+## Hardware decode (D3D11VA)
+
+`[media] hw_decode` selects the policy (`auto` by default, `off` to force the
+CPU). With `auto`, every video is pre-flighted once with
+`ffmpeg -hwaccel <candidate> -frames:v 1 -f null -`; a failure (unsupported
+profile, no driver) silently falls back to software and the working decoder is
+recorded in `VideoInfo::hwaccel`.
+
+Because frames still have to come back to system memory for the pipe, hardware
+decode only wins when the decoded frame is much bigger than the delivered frame.
+`auto` therefore enables it only when `source_height / output_height >= 1.5`.
+On the test machine a 1080p source with no downscale was ~10% *slower* with
+hardware; the case it is meant for is 4K content on a smaller screen.
+
 ## Measurements (Ryzen/AMD iGPU, 1920x1200, release build)
 
-| Content | Decode size | `lwed` CPU | RSS |
-| --- | --- | --- | --- |
-| 1080p30 H.264 | 1920x1080 | ~77% of one core | ~206 MB |
-| Same, `max_height = 720` | 1280x720 | ~41% of one core | ~198 MB |
-| 4K30 H.264, `max_height = 720` | 1280x720 | ~41% of one core | ~198 MB |
+Total CPU of `lwed` **plus** its `ffmpeg` child, averaged over 20 s. The child
+does the decode, so counting only `lwed` hides most of the cost.
 
-These numbers miss the M2 exit criteria (≤ 8% of a core for 1080p60) and are the
-baseline for the next steps: hardware decode, YUV sampling on the GPU, and a
-staging ring buffer instead of `write_texture` per frame.
+| Content | Output | Decode | Total CPU |
+| --- | --- | --- | --- |
+| 1080p30 H.264 | 1920x1080 | software | ~355% of one core |
+| 1080p30 H.264 | 1920x1080 | d3d11va (forced) | ~389% of one core |
+| 4K30 H.264 | 1280x720 | software | ~753% of one core |
+| 4K30 H.264 | 1280x720 | d3d11va | ~365% of one core |
+
+Hardware decode halves the 4K case but does not reach the M2 exit criteria
+(≤ 8% of a core for 1080p60), because the pipe download and the RGBA upload per
+frame now dominate. Next steps: zero-copy texture sharing instead of a pipe,
+YUV sampling on the GPU, and a staging ring buffer.
 
 ## Revisit when
 
 - `ffmpeg-next` builds cleanly on both our Windows targets (MSVC + GNU), or
-- the subprocess copy becomes the bottleneck after hardware decode lands.
+- frames can be shared as GPU textures instead of copied through a pipe.

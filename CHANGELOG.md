@@ -11,6 +11,10 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 - Video wallpapers (M2, first slice): `lwe set video:<file>` plays MP4/MOV/WebM
   via a local `ffmpeg` process, loops seamlessly, and paces frames by timestamp.
+- Hardware video decoding (D3D11VA, `[media] hw_decode = "auto"`): pre-flighted
+  per file, used when the source is at least 1.5x taller than the output, and
+  falls back to software silently. Measured total CPU for 4K30 at 720p: ~753%
+  to ~365% of one core.
 - Auto-downscale (FR-2.9): `[media] max_height` caps decoded height for video and
   images. `0` (default) follows the monitor, so a 4K file on a 1080p screen is
   decoded at 1080p. A 720 cap roughly halved CPU in testing.

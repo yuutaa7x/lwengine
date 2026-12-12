@@ -21,12 +21,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use lwe_core::assignment;
-use lwe_core::config::{Config, Fit, WallpaperSource, WallpaperSpec};
+use lwe_core::config::{Config, Fit, HwDecode, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
 use lwe_core::resolve::resolve_locator;
 use lwe_media::Frame;
 use lwe_media::image::load_image_capped;
-use lwe_media::video::{self, VideoDecoder, VideoInfo};
+use lwe_media::video::{self, HwAccel, VideoDecoder, VideoInfo};
 use lwe_platform::{DisplayBackend, DisplayEvent, MonitorInfo, SurfaceHandle};
 use lwe_render::{Renderer, builtin_shader};
 
@@ -57,6 +57,8 @@ pub struct LoadJob {
     pub config_dir: PathBuf,
     /// Effective `[media] max_height` for this monitor (FR-2.9).
     pub max_height: u32,
+    /// Whether the GPU decoder may be used for this load.
+    pub hw_decode: HwDecode,
 }
 
 /// Messages handled by the render thread.
@@ -155,7 +157,12 @@ fn load(job: &LoadJob) -> Result<Loaded, String> {
         WallpaperSource::Video => {
             let path = resolve_locator(&job.spec, &job.library, &job.config_dir)
                 .map_err(|error| error.to_string())?;
-            let info = video::probe(&path, job.max_height).map_err(|error| error.to_string())?;
+            let hw = match job.hw_decode {
+                HwDecode::Auto => HwAccel::Auto,
+                HwDecode::Off => HwAccel::Off,
+            };
+            let info =
+                video::probe(&path, job.max_height, hw).map_err(|error| error.to_string())?;
             Ok(Loaded::Video { path, info })
         }
     }
@@ -404,7 +411,13 @@ impl State {
                             monitor.clone(),
                             VideoPlayback::spawn(&monitor, path.clone(), info.clone()),
                         );
-                        tracing::info!(monitor = %monitor, size = ?(info.width, info.height), fps = info.fps, "video started");
+                        tracing::info!(
+                            monitor = %monitor,
+                            size = ?(info.width, info.height),
+                            fps = info.fps,
+                            hwaccel = info.hwaccel.unwrap_or("software"),
+                            "video started"
+                        );
                     }
                     if let Loaded::Shader {
                         path: Some(path), ..
@@ -488,6 +501,7 @@ impl State {
                 library: self.config.general.library.clone(),
                 config_dir: self.config_dir.clone(),
                 max_height: media_cap(&self.config, &monitor),
+                hw_decode: self.config.media.hw_decode,
             };
             if self.loads.send(job).is_err() {
                 tracing::warn!("loader thread stopped; cannot apply wallpapers");
@@ -743,6 +757,7 @@ impl State {
                 config_dir: self.config_dir.clone(),
                 // Hot reload only re-reads shader files; the cap is irrelevant.
                 max_height: self.config.media.max_height,
+                hw_decode: self.config.media.hw_decode,
             };
             if self.loads.send(job).is_err() {
                 return;

@@ -10,6 +10,7 @@ mod gradient;
 mod offscreen;
 mod renderer;
 mod shader;
+mod video;
 
 pub use fit::{FitTransform, fit_transform};
 pub use gpu::Gpu;
@@ -17,6 +18,7 @@ pub use gradient::Gradient;
 pub use offscreen::Offscreen;
 pub use renderer::Renderer;
 pub use shader::{BUILTIN_PLASMA, ImageWallpaper, ShaderWallpaper, builtin_shader, validate_wgsl};
+pub use video::{Nv12Planes, YuvWallpaper};
 
 /// Errors from GPU initialization or rendering.
 #[derive(Debug, thiserror::Error)]

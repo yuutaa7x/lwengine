@@ -13,16 +13,22 @@ use lwe_core::native::NativeWindow;
 
 use crate::gpu::Gpu;
 use crate::shader::{ImageWallpaper, ShaderWallpaper};
+use crate::video::{Nv12Planes, YuvWallpaper};
 use crate::{RenderError, preferred_format};
 
 /// Content assigned to one monitor.
 #[derive(Debug)]
 enum Content {
     Image(ImageWallpaper),
+    Video(YuvWallpaper),
     Shader(ShaderWallpaper),
 }
 
 impl Content {
+    /// Content that must be redrawn every tick even without new input.
+    ///
+    /// Video is not listed: a new frame marks the target dirty, so a 30 fps
+    /// source is presented 30 times per second instead of once per loop tick.
     const fn is_animated(&self) -> bool {
         matches!(self, Self::Shader(_))
     }
@@ -245,6 +251,54 @@ impl Renderer {
         self.set_image(key, source_size, rgba, fit)
     }
 
+    /// Upload an NV12 frame and make it the content of `key`.
+    ///
+    /// Video goes through here so the YUV→RGB conversion stays on the GPU: the
+    /// CPU only copies the pipe payload into two small plane textures.
+    pub fn set_video(
+        &mut self,
+        key: u64,
+        frame: Nv12Planes<'_>,
+        fit: Fit,
+    ) -> Result<(), RenderError> {
+        let target = self
+            .targets
+            .get_mut(&key)
+            .ok_or(RenderError::UnknownTarget(key))?;
+        let video = YuvWallpaper::new(
+            self.gpu.device(),
+            self.gpu.queue(),
+            target.config.format,
+            frame,
+            fit,
+            (target.config.width, target.config.height),
+        )?;
+        target.content = Some(Content::Video(video));
+        target.dirty = true;
+        Ok(())
+    }
+
+    /// Upload a new NV12 frame, reusing the existing planes when the size
+    /// matches. This is the per-frame path for video playback.
+    pub fn update_video(
+        &mut self,
+        key: u64,
+        frame: Nv12Planes<'_>,
+        fit: Fit,
+    ) -> Result<(), RenderError> {
+        let target = self
+            .targets
+            .get_mut(&key)
+            .ok_or(RenderError::UnknownTarget(key))?;
+        if let Some(Content::Video(video)) = target.content.as_mut() {
+            if video.fit == fit && video.update(self.gpu.queue(), frame) {
+                target.dirty = true;
+                return Ok(());
+            }
+        }
+        self.set_video(key, frame, fit)
+    }
+
     /// Compile `source` and make it the content of `key`.
     ///
     /// On failure the previous content is kept, which makes shader hot-reload
@@ -283,6 +337,9 @@ impl Renderer {
         target.dirty = true;
         if let Some(Content::Image(image)) = &target.content {
             image.resize(self.gpu.queue(), size);
+        }
+        if let Some(Content::Video(video)) = &target.content {
+            video.resize(self.gpu.queue(), size);
         }
         Ok(())
     }
@@ -327,6 +384,9 @@ impl Renderer {
         match content {
             Content::Image(image) => {
                 image.draw(self.gpu.device(), self.gpu.queue(), &view);
+            }
+            Content::Video(video) => {
+                video.draw(self.gpu.device(), self.gpu.queue(), &view);
             }
             Content::Shader(shader) => {
                 shader.draw(

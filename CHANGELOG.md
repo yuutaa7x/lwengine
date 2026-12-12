@@ -31,7 +31,24 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   surfaces are rebuilt automatically.
 - ADR-0004 documents the Win32 attachment design, including its deviations.
 
+### Changed
+
+- Video frames reach the GPU as NV12 instead of RGBA: the CPU copies 1.5 bytes
+  per pixel into two plane textures and the shader converts to RGB. Measured
+  1080p30 software decode on one machine: 164% of one core before, 35–39%
+  after (see `docs/benchmarks.md`).
+- The video worker paces frames to the source frame rate. Without this the pipe
+  drains as fast as the CPU allows, so `ffmpeg` decodes ahead of playback and
+  only burns power.
+- Video targets are redrawn only when a new frame arrives, so a 30 fps source is
+  presented 30 times per second instead of once per loop tick.
+
 ### Fixed
+
+- Resizing a video surface no longer zeroes the fit transform, which used to
+  stretch the picture after a display mode change.
+- The NV12 fragment shader mixes `vec3` and scalar arguments in `clamp`, which
+  fails validation; the pipeline now compiles.
 
 - The wallpaper window is inserted directly below `SHELLDLL_DefView` instead of
   the bottom of `Progman`'s z-order. On Windows 11 the desktop wallpaper is

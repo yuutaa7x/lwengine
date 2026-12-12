@@ -49,6 +49,33 @@ baseline rilis karena mesin ini adalah laptop/APU, bukan mesin referensi.
 > Debug build tidak boleh dipakai untuk klaim performa. Jalankan dengan
 > `--release` dan isi tabel environment di atas.
 
+## M2 — video 1080p30, jalur NV12 vs RGBA
+
+Klip uji: H.264 `testsrc2` 1920x1080@30, 20 detik, dibuat dengan
+`ffmpeg -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=20`.
+Decode **software** (`hwaccel=software`, sumber 1080p tidak memenuhi rasio 1.5x
+untuk HW decode). Output 1920x1080 di monitor 1920x1200.
+
+Metode: `lwed --config <berkas sementara>` dijalankan 8–10 detik untuk warmup,
+lalu CPU diukur dari `TotalProcessorTime` proses `lwed` + `ffmpeg` selama
+15–20 detik. Angka adalah persen dari satu core.
+
+| Varian | ffmpeg | lwed | Total |
+| --- | --- | --- | --- |
+| HEAD sebelum NV12 (pipe RGBA) | 79.0% | 85.5% | 164.5% |
+| NV12, tanpa pacing | 157.3% | 70.8% | 228.1% |
+| **NV12 + pacing fps sumber** | 26.3–30.6% | 8.4–8.6% | 34.7–39.2% |
+
+Catatan penting:
+
+- Versi NV12 tanpa pacing lebih boros daripada RGBA: buffer dipakai ulang, jadi
+  pipe cepat kosong dan `ffmpeg` decode secepat CPU, bukan secepat playback.
+  Pacing di worker video (`pace()` di `lwe-daemon`) menutup celah itu.
+- RSS `lwed` tetap sekitar 195–200 MB pada jalur ini, di atas target M2
+  (≤150 MB). Belum diselidiki.
+- Satu mesin (APU terintegrasi), satu sampel untuk baris HEAD. Target M2
+  (CPU ≤ 8% satu core) belum tercapai; sisa biaya ada di decode software.
+
 ## Baseline per platform (diisi saat M1/M2)
 
 | Skenario | Windows | Linux X11 | Linux Wayland |

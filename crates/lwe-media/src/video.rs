@@ -16,7 +16,33 @@ use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use crate::{Frame, MediaError};
+use crate::MediaError;
+
+/// One decoded video frame in NV12: a luma plane plus interleaved chroma.
+///
+/// NV12 keeps the payload at 1.5 bytes per pixel (versus 4 for RGBA) and lets
+/// the GPU do the YUV→RGB conversion, which removes a full-frame CPU pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    /// `width * height` bytes.
+    pub luma: Vec<u8>,
+    /// `width * height / 2` bytes; each row is `width` bytes of U,V pairs.
+    pub chroma: Vec<u8>,
+}
+
+impl VideoFrame {
+    /// Bytes of luma for `width * height`.
+    pub fn luma_bytes(width: u32, height: u32) -> usize {
+        width as usize * height as usize
+    }
+
+    /// Bytes of interleaved chroma (half a byte... one byte per pixel pair).
+    pub fn chroma_bytes(width: u32, height: u32) -> usize {
+        width as usize * height as usize / 2
+    }
+}
 
 /// Hardware decoder the caller allows us to try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -201,9 +227,8 @@ pub struct VideoDecoder {
     stdout: ChildStdout,
     width: u32,
     height: u32,
-    frame_bytes: usize,
-    index: u64,
-    pts_step: Duration,
+    luma_bytes: usize,
+    chroma_bytes: usize,
 }
 
 impl VideoDecoder {
@@ -224,11 +249,11 @@ impl VideoDecoder {
                 "-an",
                 "-sn",
                 "-vf",
-                &format!("scale={size}:flags=fast_bilinear"),
+                &format!("scale={size}:flags=fast_bilinear,format=nv12"),
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "rgba",
+                "nv12",
                 "-fps_mode",
                 "passthrough",
                 "pipe:1",
@@ -247,24 +272,13 @@ impl VideoDecoder {
             .stdout
             .take()
             .ok_or_else(|| MediaError::Tool("ffmpeg produced no stdout pipe".to_owned()))?;
-        let frame_bytes = usize::try_from(info.width)
-            .ok()
-            .and_then(|width| {
-                usize::try_from(info.height)
-                    .ok()
-                    .and_then(|height| width.checked_mul(height))
-            })
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| MediaError::Decode("frame size overflows".to_owned()))?;
-        let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
         Ok(Self {
             child,
             stdout,
             width: info.width,
             height: info.height,
-            frame_bytes,
-            index: 0,
-            pts_step: Duration::from_secs_f64(1.0 / fps),
+            luma_bytes: VideoFrame::luma_bytes(info.width, info.height),
+            chroma_bytes: VideoFrame::chroma_bytes(info.width, info.height),
         })
     }
 
@@ -273,46 +287,47 @@ impl VideoDecoder {
     }
 
     /// Next frame, or `None` at end of stream. The caller loops by reopening.
-    pub fn next_frame(&mut self) -> Result<Option<Frame>, MediaError> {
-        self.next_frame_with(None)
+    pub fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+        self.next_frame_with(None, None)
     }
 
-    /// Like [`Self::next_frame`], but may reuse `buffer` instead of allocating.
+    /// Like [`Self::next_frame`], but may reuse plane buffers instead of
+    /// allocating.
     ///
-    /// Every byte of the buffer is overwritten, so a recycled buffer needs no
-    /// clearing. Playback passes buffers back to avoid one 1080p allocation and
-    /// memset per frame.
+    /// Every byte of a buffer is overwritten, so recycled buffers need no
+    /// clearing. Playback hands buffers back to avoid per-frame allocations.
     pub fn next_frame_with(
         &mut self,
-        buffer: Option<Vec<u8>>,
-    ) -> Result<Option<Frame>, MediaError> {
-        let mut buffer = match buffer {
-            // Length already matches and every byte is overwritten below.
-            Some(buffer) if buffer.len() == self.frame_bytes => buffer,
-            _ => vec![0; self.frame_bytes],
-        };
-        let mut filled = 0;
-        while filled < self.frame_bytes {
-            match self.stdout.read(&mut buffer[filled..]) {
-                Ok(0) => break,
-                Ok(read) => filled += read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(MediaError::Decode(format!("reading frame: {error}"))),
-            }
-        }
-        if filled == 0 {
+        luma: Option<Vec<u8>>,
+        chroma: Option<Vec<u8>>,
+    ) -> Result<Option<VideoFrame>, MediaError> {
+        let mut luma = reusable(luma, self.luma_bytes);
+        let mut chroma = reusable(chroma, self.chroma_bytes);
+
+        let luma_filled = read_full(&mut self.stdout, &mut luma)?;
+        if luma_filled == 0 {
             self.reap();
             return Ok(None);
         }
-        if filled < self.frame_bytes {
+        if luma_filled < self.luma_bytes {
             return Err(MediaError::Decode(format!(
-                "truncated frame: {filled} of {} bytes",
-                self.frame_bytes
+                "truncated luma plane: {luma_filled} of {} bytes",
+                self.luma_bytes
             )));
         }
-        let pts = self.pts_step * u32::try_from(self.index).unwrap_or(u32::MAX);
-        self.index += 1;
-        Frame::new(self.width, self.height, buffer, pts).map(Some)
+        let chroma_filled = read_full(&mut self.stdout, &mut chroma)?;
+        if chroma_filled < self.chroma_bytes {
+            return Err(MediaError::Decode(format!(
+                "truncated chroma plane: {chroma_filled} of {} bytes",
+                self.chroma_bytes
+            )));
+        }
+        Ok(Some(VideoFrame {
+            width: self.width,
+            height: self.height,
+            luma,
+            chroma,
+        }))
     }
 
     /// Kill the child without waiting on the pipe. Safe to call twice.
@@ -322,6 +337,28 @@ impl VideoDecoder {
             let _ = self.child.wait();
         }
     }
+}
+
+/// Reuse `buffer` when it already has the right length, otherwise allocate.
+fn reusable(buffer: Option<Vec<u8>>, len: usize) -> Vec<u8> {
+    match buffer {
+        Some(buffer) if buffer.len() == len => buffer,
+        _ => vec![0; len],
+    }
+}
+
+/// Fill `buffer`, returning how many bytes were read before end of stream.
+fn read_full(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, MediaError> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match reader.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(MediaError::Decode(format!("reading frame: {error}"))),
+        }
+    }
+    Ok(filled)
 }
 
 impl Drop for VideoDecoder {

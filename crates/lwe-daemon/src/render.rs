@@ -24,11 +24,10 @@ use lwe_core::assignment;
 use lwe_core::config::{Config, Fit, HwDecode, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
 use lwe_core::resolve::resolve_locator;
-use lwe_media::Frame;
 use lwe_media::image::load_image_capped;
-use lwe_media::video::{self, HwAccel, VideoDecoder, VideoInfo};
+use lwe_media::video::{self, HwAccel, VideoDecoder, VideoFrame, VideoInfo};
 use lwe_platform::{DisplayBackend, DisplayEvent, MonitorInfo, SurfaceHandle};
-use lwe_render::{Renderer, builtin_shader};
+use lwe_render::{Nv12Planes, Renderer, builtin_shader};
 
 /// A wallpaper decoded and ready for the GPU.
 #[derive(Debug)]
@@ -177,11 +176,23 @@ fn media_cap(config: &Config, monitor: &MonitorInfo) -> u32 {
     }
 }
 
+/// Sleep until the next frame is due, keeping the schedule drift-free.
+///
+/// Blocking here is what keeps `ffmpeg` at the source frame rate: the child
+/// stops decoding once the pipe is full.
+fn pace(next_due: &mut Instant, interval: Duration) {
+    let now = Instant::now();
+    if *next_due > now {
+        std::thread::sleep(*next_due - now);
+    }
+    *next_due = (*next_due).max(Instant::now()) + interval;
+}
+
 /// One monitor's video: a worker that decodes, and the pacing state.
 struct VideoPlayback {
-    frames: Option<Receiver<Frame>>,
-    /// Frame buffers handed back to the worker after upload (no per-frame alloc).
-    recycle: Sender<Vec<u8>>,
+    frames: Option<Receiver<VideoFrame>>,
+    /// Plane buffers handed back to the worker after upload (no per-frame alloc).
+    recycle: Sender<(Vec<u8>, Vec<u8>)>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     interval: Duration,
@@ -191,16 +202,18 @@ struct VideoPlayback {
 impl VideoPlayback {
     /// Start (or restart) decoding `path` on a worker thread.
     fn spawn(monitor: &MonitorId, path: PathBuf, info: VideoInfo) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<Frame>(2);
-        let (recycle, recycled) = mpsc::channel::<Vec<u8>>();
+        let (sender, receiver) = mpsc::sync_channel::<VideoFrame>(2);
+        let (recycle, recycled) = mpsc::channel::<(Vec<u8>, Vec<u8>)>();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_monitor = monitor.clone();
         let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
+        let interval = Duration::from_secs_f64(1.0 / fps);
         let worker = std::thread::Builder::new()
             .name(format!("lwe-video-{monitor}"))
             .spawn(move || {
-                let mut pool: Vec<Vec<u8>> = Vec::new();
+                let mut pool: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                let mut next_due = Instant::now();
                 while !worker_stop.load(Ordering::Relaxed) {
                     let mut decoder = match VideoDecoder::open(&path, &info) {
                         Ok(decoder) => decoder,
@@ -213,14 +226,26 @@ impl VideoPlayback {
                         if worker_stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        while let Ok(buffer) = recycled.try_recv() {
+                        while let Ok(buffers) = recycled.try_recv() {
                             if pool.len() < 4 {
-                                pool.push(buffer);
+                                pool.push(buffers);
                             }
                         }
-                        match decoder.next_frame_with(pool.pop()) {
-                            // A full channel paces decoding to playback speed.
+                        let (luma, chroma) = match pool.pop() {
+                            Some((luma, chroma)) => (Some(luma), Some(chroma)),
+                            None => (None, None),
+                        };
+                        match decoder.next_frame_with(luma, chroma) {
                             Ok(Some(frame)) => {
+                                // Pace to the source rate. Without this the pipe
+                                // drains as fast as the CPU allows, so `ffmpeg`
+                                // decodes ahead of playback and only wastes power.
+                                pace(&mut next_due, interval);
+                                if worker_stop.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                // A full channel blocks the worker, so a slow
+                                // render thread also slows decoding down.
                                 if sender.send(frame).is_err() {
                                     return;
                                 }
@@ -241,17 +266,22 @@ impl VideoPlayback {
             recycle,
             stop,
             worker: Some(worker),
-            interval: Duration::from_secs_f64(1.0 / fps),
+            interval,
             next_due: Instant::now(),
         }
     }
 
     /// Newest decoded frame, discarding older backlog.
-    fn drain_latest(&self) -> Option<Frame> {
+    ///
+    /// The planes of a skipped frame go back to the decoder, so a backlog
+    /// costs no allocations later.
+    fn drain_latest(&self) -> Option<VideoFrame> {
         let receiver = self.frames.as_ref()?;
         let mut latest = None;
         while let Ok(frame) = receiver.try_recv() {
-            latest = Some(frame);
+            if let Some(previous) = latest.replace(frame) {
+                let _ = self.recycle.send((previous.luma, previous.chroma));
+            }
         }
         latest
     }
@@ -679,7 +709,7 @@ impl State {
             return;
         }
         let monitors: Vec<MonitorId> = self.videos.keys().cloned().collect();
-        let mut ready: Vec<(MonitorId, Frame)> = Vec::new();
+        let mut ready: Vec<(MonitorId, VideoFrame)> = Vec::new();
         let now = Instant::now();
         for monitor in monitors {
             let Some(playback) = self.videos.get_mut(&monitor) else {
@@ -701,29 +731,30 @@ impl State {
             }
         }
         for (monitor, frame) in ready {
-            let Some(handle) = self.attached.get(&monitor) else {
-                continue;
-            };
             let fit = self
                 .cache
                 .get(&monitor)
                 .map(|cached| cached.fit)
                 .unwrap_or(Fit::Cover);
-            let Frame {
+            let VideoFrame {
                 width,
                 height,
-                rgba,
-                ..
+                luma,
+                chroma,
             } = frame;
-            if let Err(error) = self
-                .renderer
-                .update_image(handle.0, (width, height), &rgba, fit)
-            {
-                tracing::warn!(monitor = %monitor, %error, "failed to upload a video frame");
+            if let Some(handle) = self.attached.get(&monitor) {
+                let planes = Nv12Planes {
+                    size: (width, height),
+                    luma: &luma,
+                    chroma: &chroma,
+                };
+                if let Err(error) = self.renderer.update_video(handle.0, planes, fit) {
+                    tracing::warn!(monitor = %monitor, %error, "failed to upload a video frame");
+                }
             }
+            // Give the planes back so the decoder does not allocate again.
             if let Some(playback) = self.videos.get(&monitor) {
-                // Give the buffer back so the decoder does not allocate again.
-                let _ = playback.recycle.send(rgba);
+                let _ = playback.recycle.send((luma, chroma));
             }
         }
     }

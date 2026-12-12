@@ -146,13 +146,10 @@ impl Renderer {
             .create_surface(Arc::clone(&window))
             .map_err(|error| RenderError::Surface(error.to_string()))?;
 
-        if surface
-            .get_capabilities(self.gpu.adapter())
-            .formats
-            .is_empty()
-        {
-            tracing::info!("adapter cannot present to the wallpaper window; rebinding");
-            self.gpu.rebind(&surface)?;
+        // The first attach creates the (single) device from this surface, so
+        // no probe device is ever thrown away. A later attach rebinds only if
+        // the current adapter cannot present to the new surface.
+        if self.gpu.ensure_device(&surface)? {
             reset_targets(&self.gpu, &mut self.targets);
         }
 

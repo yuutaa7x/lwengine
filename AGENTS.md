@@ -27,9 +27,10 @@ Known gaps (do not report these as new bugs):
 - Playback CPU still misses the M2 target: 1080p60 with D3D11VA costs 20–22% of
   one core in total (`lwed` ~14%, `ffmpeg` ~6%) on an integrated GPU, against a
   target of ≤ 8%. See `docs/benchmarks.md`.
-- The daemon's RSS is ~187 MB before any content renders (wgpu instance, two
-  devices across the Vulkan→DX12 rebind, driver heap) and ~197 MB with video,
-  against a target of ≤ 150 MB.
+- The daemon's RSS is ~187 MB before any content renders (single DX12 device +
+  driver heap) and ~197 MB with video, against a target of ≤ 150 MB. Lazy GPU
+  init (device dibuat hanya saat attach) menghapus rebind tetapi tidak menurunkan
+  angka; baseline driver ini.
 - AVIF stills decode through `ffmpeg` as well (ADR-0006), so they are the only
   image format that needs it; PNG, JPEG, and WebP decode in-process.
 - DPI awareness V2 is set at runtime, not via manifest (M3).

@@ -110,11 +110,12 @@ Metode: `lwed` dijalankan 12 detik, lalu `WorkingSet64` dibaca tiap detik selama
 | Gambar statis 1920x1080 | 186.9 MB | tidak bergerak selama 25 detik |
 | Video 1080p30 | 196.6–196.8 MB | tidak naik selama 20 detik |
 
-Artinya sekitar 187 MB sudah dipakai sebelum konten apa pun dirender (instance,
-dua device saat rebind Vulkan→DX12, dan heap driver), sementara jalur video hanya
-menambah ~10 MB. Target NFR-4 (≤150 MB) tidak bisa dicapai dengan mengurangi
-buffer video; yang perlu diselidiki adalah biaya baseline wgpu/driver itu.
-Belum diselidiki lebih jauh.
+Artinya sekitar 187 MB sudah dipakai sebelum konten apa pun dirender. Investigasi
+lazy GPU init (device dibuat hanya saat `attach`, dari surface yang ada) menghapus
+rebind dan device probe yang dibuang, tetapi RSS tetap ~187 MB — jadi angka ini
+adalah baseline satu device DX12 pada driver ini, bukan kebocoran. Target NFR-4
+(≤150 MB) tidak tercapai pada perangkat ini; kemungkinan butuh backend lain
+(Vulkan) atau pengurangan fitur, belum diselidiki.
 
 ## Baseline per platform (diisi saat M1/M2)
 

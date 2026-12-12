@@ -22,7 +22,8 @@ Known gaps (do not report these as new bugs):
 
 - Linux is still `headless`; x11/wayland backends are M4/M5.
 - Video decodes through an external `ffmpeg`/`ffprobe` process (ADR-0005): no
-  hardware decode, no library watcher, and `lwe library` is still missing.
+  hardware decode, and no library watcher — folders are managed with
+  `lwe library`, but new files need a manual `lwe library scan`.
 - Playback CPU misses the M2 target (~77% of one core for 1080p30, measured on an
   integrated GPU).
 - AVIF is not decoded; PNG, JPEG, and WebP are.

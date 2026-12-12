@@ -99,11 +99,12 @@ fondasi  win     media  beta   x11     wayland v1.0
 
 **Status (2026-12-12):** slice pertama selesai — decode video lewat subprocess
 `ffmpeg` (ADR-0005), loop seamless, pacing per timestamp, auto-downscale
-`[media] max_height` (FR-2.9), upload ke tekstur yang dipakai ulang, dan HW decode
-D3D11VA dengan deteksi per file + fallback software. Belum: staging ring buffer /
-zero-copy texture sharing, library watcher, `lwe library`, bench, serta target
-CPU/RSS di exit criteria (total CPU terukur ~365% satu core untuk 4K30 di output
-720p, dan ~355% untuk 1080p30 — masih jauh dari ≤ 8%).
+`[media] max_height` (FR-2.9), upload ke tekstur yang dipakai ulang, HW decode
+D3D11VA dengan deteksi per file + fallback software, dan perintah
+`lwe library add|remove|list|scan` (hanya daftar folder; watcher belum). Belum:
+staging ring buffer / zero-copy texture sharing, library watcher, bench, serta
+target CPU/RSS di exit criteria (total CPU terukur ~365% satu core untuk 4K30 di
+output 720p, dan ~355% untuk 1080p30 — masih jauh dari ≤ 8%).
 
 **FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 

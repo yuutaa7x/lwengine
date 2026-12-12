@@ -54,6 +54,11 @@ enum CliCommand {
     Resume,
     /// Re-read the config from disk.
     Reload,
+    /// Manage the folders scanned for wallpapers.
+    Library {
+        #[command(subcommand)]
+        command: LibraryCommand,
+    },
     /// List monitors with their stable IDs.
     List,
     /// Inspect or validate the configuration file.
@@ -79,6 +84,26 @@ enum ConfigCommand {
     Show,
     /// Validate the config file.
     Validate,
+}
+
+#[derive(Debug, Subcommand)]
+enum LibraryCommand {
+    /// Add a folder to the wallpaper library.
+    Add {
+        /// Folder that contains wallpapers.
+        #[arg(value_name = "PATH")]
+        path: String,
+    },
+    /// Remove a folder from the wallpaper library.
+    Remove {
+        /// Folder to remove from the library.
+        #[arg(value_name = "PATH")]
+        path: String,
+    },
+    /// List the library folders.
+    List,
+    /// Count supported media files in every library folder.
+    Scan,
 }
 
 /// CLI-side fit mode; mirrors [`Fit`] so core stays free of clap.
@@ -158,6 +183,16 @@ async fn run() -> anyhow::Result<()> {
         }
         CliCommand::Reload => {
             let payload = send(IpcCommand::Reload).await?;
+            print_payload(&payload, cli.json);
+        }
+        CliCommand::Library { command } => {
+            let command = match command {
+                LibraryCommand::Add { path } => IpcCommand::LibraryAdd { path },
+                LibraryCommand::Remove { path } => IpcCommand::LibraryRemove { path },
+                LibraryCommand::List => IpcCommand::LibraryList,
+                LibraryCommand::Scan => IpcCommand::LibraryScan,
+            };
+            let payload = send(command).await?;
             print_payload(&payload, cli.json);
         }
         CliCommand::List => {
@@ -321,6 +356,30 @@ fn print_payload(payload: &Payload, json: bool) {
         Payload::ConfigPath { path } => println!("{path}"),
         Payload::Config { toml } => print!("{toml}"),
         Payload::Valid { valid } => println!("config valid: {valid}"),
+        Payload::Library {
+            folders,
+            total,
+            errors,
+        } => {
+            if folders.is_empty() {
+                println!("library is empty; add a folder with `lwe library add <path>`");
+            } else {
+                println!("{:<60} {:>6} {:>5}", "PATH", "EXISTS", "FILES");
+                for folder in folders {
+                    let exists = if folder.exists { "yes" } else { "no" };
+                    let files = folder
+                        .files
+                        .map_or_else(|| "-".to_owned(), |n| n.to_string());
+                    println!("{:<60} {:>6} {:>5}", folder.path, exists, files);
+                }
+            }
+            if let Some(total) = total {
+                println!("{total} media file(s)");
+            }
+            for error in errors {
+                eprintln!("warning: {error}");
+            }
+        }
     }
 }
 

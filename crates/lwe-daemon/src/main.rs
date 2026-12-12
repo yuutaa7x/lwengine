@@ -11,7 +11,7 @@
 
 mod render;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -19,7 +19,7 @@ use std::time::Instant;
 use anyhow::Context as _;
 use clap::Parser;
 use lwe_core::config::{Config, ConfigError, WallpaperSource};
-use lwe_core::ipc::{self, Command, Payload, Request, Response};
+use lwe_core::ipc::{self, Command, LibraryFolder, Payload, Request, Response};
 use lwe_core::monitor::MonitorId;
 use lwe_core::paths::ProjectPaths;
 use lwe_core::resolve::resolve_locator;
@@ -29,6 +29,13 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, error, info, warn};
 
 use crate::render::{Command as RenderCommand, LoadJob, Snapshot};
+
+/// Video extensions counted by `lwe library scan` (FR-2.2).
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm"];
+
+/// Guard rails so one huge or deeply nested folder cannot stall the daemon.
+const MAX_SCAN_DEPTH: usize = 16;
+const MAX_SCAN_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Parser)]
 #[command(name = "lwed", version, about = "LWEngine background daemon")]
@@ -216,14 +223,14 @@ async fn handle_connection(
 
     let request: Request = ipc::decode_line(line.trim()).context("decoding request")?;
     debug!(id = request.id, command = ?request.command, "handling request");
-    let response = dispatch(&state, &request);
+    let response = dispatch(&state, &request).await;
     let encoded = ipc::encode_line(&response).context("encoding response")?;
     write_half.write_all(encoded.as_bytes()).await?;
     write_half.flush().await?;
     Ok(())
 }
 
-fn dispatch(state: &AppState, request: &Request) -> Response {
+async fn dispatch(state: &AppState, request: &Request) -> Response {
     let id = request.id;
     let payload = match &request.command {
         Command::Ping => Payload::Pong {
@@ -297,6 +304,30 @@ fn dispatch(state: &AppState, request: &Request) -> Response {
                 }
             }
             Err(error) => return Response::err(id, format!("invalid config: {error}")),
+        },
+        Command::LibraryAdd { path } => match library_add(state, path) {
+            Ok(message) => Payload::Ack { message },
+            Err(message) => return Response::err(id, message),
+        },
+        Command::LibraryRemove { path } => match library_remove(state, path) {
+            Ok(message) => Payload::Ack { message },
+            Err(message) => return Response::err(id, message),
+        },
+        Command::LibraryList => match library_list(state) {
+            Ok(folders) => Payload::Library {
+                folders,
+                total: None,
+                errors: Vec::new(),
+            },
+            Err(message) => return Response::err(id, message),
+        },
+        Command::LibraryScan => match library_scan(state).await {
+            Ok((folders, total, errors)) => Payload::Library {
+                folders,
+                total: Some(total),
+                errors,
+            },
+            Err(message) => return Response::err(id, message),
         },
     };
     Response::ok(id, payload)
@@ -381,4 +412,431 @@ fn check_locator(
     resolve_locator(spec, &config.general.library, config_dir)
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Library folders (FR-1.3, FR-5.1)
+//
+// The folder list lives in the config (`general.library`), which stays the
+// single source of truth (INV-4); the daemon only edits and re-reads it.
+// ---------------------------------------------------------------------------
+
+fn library_list(state: &AppState) -> Result<Vec<LibraryFolder>, String> {
+    let config = Config::load_or_default(&state.config_path).map_err(|error| error.to_string())?;
+    Ok(config
+        .general
+        .library
+        .iter()
+        .map(|path| LibraryFolder {
+            path: path.display().to_string(),
+            exists: path.is_dir(),
+            files: None,
+        })
+        .collect())
+}
+
+fn library_add(state: &AppState, raw: &str) -> Result<String, String> {
+    let path = existing_folder(raw)?;
+    let mut config =
+        Config::load_or_default(&state.config_path).map_err(|error| error.to_string())?;
+    if config
+        .general
+        .library
+        .iter()
+        .any(|known| same_path(known, &path))
+    {
+        return Err(format!("`{}` is already in the library", path.display()));
+    }
+    config.general.library.push(path.clone());
+    config
+        .save(&state.config_path)
+        .map_err(|error| error.to_string())?;
+    let _ = state.commands.send(RenderCommand::Config(Box::new(config)));
+    Ok(format!("added `{}` to the library", path.display()))
+}
+
+fn library_remove(state: &AppState, raw: &str) -> Result<String, String> {
+    let path = absolute_path(raw)?;
+    let mut config =
+        Config::load_or_default(&state.config_path).map_err(|error| error.to_string())?;
+    let Some(index) = config
+        .general
+        .library
+        .iter()
+        .position(|known| same_path(known, &path))
+    else {
+        return Err(format!("`{}` is not in the library", path.display()));
+    };
+    config.general.library.remove(index);
+    config
+        .save(&state.config_path)
+        .map_err(|error| error.to_string())?;
+    let _ = state.commands.send(RenderCommand::Config(Box::new(config)));
+    Ok(format!("removed `{}` from the library", path.display()))
+}
+
+/// Walk every library folder off the async threads (INV-5).
+async fn library_scan(
+    state: &AppState,
+) -> Result<(Vec<LibraryFolder>, usize, Vec<String>), String> {
+    let config = Config::load_or_default(&state.config_path).map_err(|error| error.to_string())?;
+    let folders = config.general.library.clone();
+    tokio::task::spawn_blocking(move || scan_folders(&folders))
+        .await
+        .map_err(|error| format!("library scan did not finish: {error}"))
+}
+
+fn scan_folders(folders: &[PathBuf]) -> (Vec<LibraryFolder>, usize, Vec<String>) {
+    let mut entries = Vec::with_capacity(folders.len());
+    let mut errors = Vec::new();
+    let mut total = 0usize;
+    for folder in folders {
+        let (files, exists) = match scan_folder(folder) {
+            Ok(files) => (files, true),
+            Err(error) => {
+                errors.push(error);
+                (0, folder.is_dir())
+            }
+        };
+        total += files;
+        entries.push(LibraryFolder {
+            path: folder.display().to_string(),
+            exists,
+            files: Some(files),
+        });
+    }
+    (entries, total, errors)
+}
+
+/// Count supported media files below `root`, skipping symlinks (cycle safety).
+fn scan_folder(root: &Path) -> Result<usize, String> {
+    if !root.is_dir() {
+        return Err(format!("folder `{}` does not exist", root.display()));
+    }
+
+    let mut files = 0usize;
+    let mut seen = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    'walk: while let Some((dir, depth)) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if depth == 0 => {
+                return Err(format!("reading `{}`: {error}", dir.display()));
+            }
+            // One unreadable subfolder must not abort the whole scan.
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > MAX_SCAN_ENTRIES {
+                tracing::warn!(
+                    root = %root.display(),
+                    limit = MAX_SCAN_ENTRIES,
+                    "library scan truncated"
+                );
+                break 'walk;
+            }
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    stack.push((entry.path(), depth + 1));
+                }
+                continue;
+            }
+            if is_media_file(&entry.path()) {
+                files += 1;
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn is_media_file(path: &Path) -> bool {
+    let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    let extension = extension.to_ascii_lowercase();
+    lwe_media::image::SUPPORTED_EXTENSIONS.contains(&extension.as_str())
+        || VIDEO_EXTENSIONS.contains(&extension.as_str())
+}
+
+fn existing_folder(raw: &str) -> Result<PathBuf, String> {
+    let path = absolute_path(raw)?;
+    if !path.exists() {
+        return Err(format!("folder `{}` does not exist", path.display()));
+    }
+    if !path.is_dir() {
+        return Err(format!("`{}` is not a folder", path.display()));
+    }
+    Ok(path)
+}
+
+fn absolute_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("path must not be empty".to_owned());
+    }
+    std::path::absolute(raw).map_err(|error| format!("resolving `{raw}`: {error}"))
+}
+
+/// Compare paths the way the platform does: `~` expanded, relative entries
+/// resolved, trailing separators ignored, and Windows paths case-insensitive.
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left = comparable(left);
+    let right = comparable(right);
+    let left: Vec<_> = left.components().collect();
+    let right: Vec<_> = right.components().collect();
+    if cfg!(windows) {
+        left.len() == right.len()
+            && left.iter().zip(&right).all(|(a, b)| {
+                a.as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+            })
+    } else {
+        left == right
+    }
+}
+
+/// Normalize a stored library path before comparing it with a CLI path.
+fn comparable(path: &Path) -> PathBuf {
+    let expanded = lwe_core::resolve::expand_tilde(&path.to_string_lossy());
+    std::path::absolute(&expanded).unwrap_or(expanded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lwe_core::ipc::transport::{self, Endpoint};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "lwe-daemon-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("must create the temp dir");
+        dir
+    }
+
+    /// A per-test endpoint so parallel tests never share a pipe or socket.
+    fn unique_endpoint(label: &str) -> Endpoint {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let name = format!("lwe-{label}-{}-{unique}", std::process::id());
+        #[cfg(windows)]
+        let address = format!(r"\\.\pipe\{name}");
+        #[cfg(not(windows))]
+        let address = std::env::temp_dir()
+            .join(format!("{name}.sock"))
+            .display()
+            .to_string();
+        Endpoint::new(address)
+    }
+
+    fn test_state(config_path: PathBuf) -> Arc<AppState> {
+        let (commands, _receiver) = std_mpsc::channel();
+        Arc::new(AppState {
+            started: Instant::now(),
+            config_path,
+            snapshot: Arc::new(Mutex::new(Snapshot::default())),
+            commands,
+        })
+    }
+
+    async fn call(endpoint: &Endpoint, command: Command) -> Response {
+        transport::call_at(endpoint, &Request { id: 1, command })
+            .await
+            .expect("ipc round-trip must succeed")
+    }
+
+    /// Drive real connections through `handle_connection`, like `lwed` does.
+    fn spawn_daemon(endpoint: &Endpoint, state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
+        let mut listener = transport::bind_at(endpoint).expect("must bind the test endpoint");
+        tokio::spawn(async move {
+            loop {
+                let Ok(connection) = listener.accept().await else {
+                    break;
+                };
+                let state = Arc::clone(&state);
+                tokio::spawn(async move {
+                    let _ = handle_connection(connection, state).await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn library_commands_roundtrip_over_ipc() {
+        let dir = temp_dir("library-ipc");
+        let config_path = dir.join("config.toml");
+        let wallpapers = dir.join("wallpapers");
+        std::fs::create_dir_all(&wallpapers).expect("must create the library folder");
+        std::fs::write(wallpapers.join("still.png"), b"x").expect("must write");
+        std::fs::write(wallpapers.join("motion.webm"), b"x").expect("must write");
+        std::fs::write(wallpapers.join("notes.txt"), b"x").expect("must write");
+
+        let endpoint = unique_endpoint("library");
+        let server = spawn_daemon(&endpoint, test_state(config_path.clone()));
+
+        // Adding an existing folder persists it in the config.
+        let response = call(
+            &endpoint,
+            Command::LibraryAdd {
+                path: wallpapers.display().to_string(),
+            },
+        )
+        .await;
+        assert!(response.ok, "unexpected error: {:?}", response.error);
+        let saved = Config::load(&config_path).expect("config must reload");
+        assert_eq!(saved.general.library.len(), 1);
+        let stored = saved.general.library[0].to_string_lossy().to_string();
+        assert!(
+            !stored.starts_with(r"\\?\"),
+            "config paths must stay readable, got {stored}"
+        );
+        assert_eq!(
+            saved.general.library[0],
+            std::path::absolute(&wallpapers).expect("absolute path")
+        );
+
+        // Adding the same folder twice is rejected.
+        let response = call(
+            &endpoint,
+            Command::LibraryAdd {
+                path: wallpapers.display().to_string(),
+            },
+        )
+        .await;
+        assert!(!response.ok, "duplicates must be rejected");
+
+        // A missing folder fails with an actionable message.
+        let missing = dir.join("missing");
+        let response = call(
+            &endpoint,
+            Command::LibraryAdd {
+                path: missing.display().to_string(),
+            },
+        )
+        .await;
+        assert!(!response.ok);
+        assert!(
+            response
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("does not exist")),
+            "unexpected error: {:?}",
+            response.error
+        );
+
+        // `list` reports the folder without scanning it.
+        match call(&endpoint, Command::LibraryList).await.payload {
+            Some(Payload::Library {
+                folders,
+                total,
+                errors,
+            }) => {
+                assert_eq!(folders.len(), 1);
+                assert!(folders[0].exists);
+                assert_eq!(folders[0].files, None);
+                assert_eq!(total, None);
+                assert!(errors.is_empty());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // `scan` counts supported media only (png + webm, not txt).
+        match call(&endpoint, Command::LibraryScan).await.payload {
+            Some(Payload::Library { folders, total, .. }) => {
+                assert_eq!(folders[0].files, Some(2));
+                assert_eq!(total, Some(2));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Removing an unknown folder is an error; removing the real one works.
+        let response = call(
+            &endpoint,
+            Command::LibraryRemove {
+                path: missing.display().to_string(),
+            },
+        )
+        .await;
+        assert!(!response.ok);
+        let response = call(
+            &endpoint,
+            Command::LibraryRemove {
+                path: wallpapers.display().to_string(),
+            },
+        )
+        .await;
+        assert!(response.ok, "unexpected error: {:?}", response.error);
+        let saved = Config::load(&config_path).expect("config must reload");
+        assert!(saved.general.library.is_empty());
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scan_reports_a_library_folder_that_disappeared() {
+        let dir = temp_dir("library-vanished");
+        let config_path = dir.join("config.toml");
+        let mut config = Config::default();
+        config.general.library.push(dir.join("gone"));
+        config.save(&config_path).expect("must save config");
+
+        let endpoint = unique_endpoint("library-vanished");
+        let server = spawn_daemon(&endpoint, test_state(config_path));
+
+        match call(&endpoint, Command::LibraryScan).await.payload {
+            Some(Payload::Library {
+                folders,
+                total,
+                errors,
+            }) => {
+                assert_eq!(folders.len(), 1);
+                assert!(!folders[0].exists);
+                assert_eq!(folders[0].files, Some(0));
+                assert_eq!(total, Some(0));
+                assert_eq!(errors.len(), 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_detection_ignores_unknown_extensions() {
+        assert!(is_media_file(Path::new("a.PNG")));
+        assert!(is_media_file(Path::new("a.mov")));
+        assert!(!is_media_file(Path::new("a.txt")));
+        assert!(!is_media_file(Path::new("no-extension")));
+    }
+
+    #[test]
+    fn duplicate_detection_normalizes_paths() {
+        let base = std::path::absolute("wallpapers").expect("absolute path");
+        let mut with_separator = base.clone().into_os_string();
+        with_separator.push(std::path::MAIN_SEPARATOR.to_string());
+        assert!(same_path(&base, Path::new(&with_separator)));
+        assert!(same_path(&base, &base.join(".")));
+
+        #[cfg(windows)]
+        {
+            let upper = base.to_string_lossy().to_uppercase();
+            assert!(same_path(&base, Path::new(&upper)));
+        }
+    }
 }

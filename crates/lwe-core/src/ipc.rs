@@ -11,7 +11,7 @@ use crate::config::{Fit, WallpaperSpec};
 use crate::monitor::MonitorInfo;
 
 /// Bumped whenever the request/response shape changes incompatibly.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// A client request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +55,18 @@ pub enum Command {
     Resume,
     /// Re-read the config from disk and apply it.
     Reload,
+    /// Add a folder to the wallpaper library (FR-1.3).
+    LibraryAdd {
+        path: String,
+    },
+    /// Remove a folder from the wallpaper library.
+    LibraryRemove {
+        path: String,
+    },
+    /// List the configured library folders.
+    LibraryList,
+    /// Walk every library folder and count supported media files.
+    LibraryScan,
 }
 
 /// A daemon response.
@@ -127,6 +139,28 @@ pub enum Payload {
     Valid {
         valid: bool,
     },
+    /// Library folders, as stored in `[general] library`.
+    Library {
+        folders: Vec<LibraryFolder>,
+        /// Supported media files across all folders; only `scan` fills this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
+        /// Folders that could not be read; only `scan` fills this.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        errors: Vec<String>,
+    },
+}
+
+/// One folder in the wallpaper library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryFolder {
+    /// Absolute path as stored in the config.
+    pub path: String,
+    /// Whether the folder exists and is readable right now.
+    pub exists: bool,
+    /// Supported media files found inside; only `scan` fills this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
 }
 
 /// Encode a message as a single JSON line.
@@ -178,5 +212,66 @@ mod tests {
         let decoded: Response = decode_line(&line).expect("must decode");
         assert!(!decoded.ok);
         assert_eq!(decoded.error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn library_command_tags_are_stable() {
+        let cases = [
+            (Command::LibraryList, "library_list"),
+            (Command::LibraryScan, "library_scan"),
+            (
+                Command::LibraryAdd {
+                    path: "C:/Wallpapers".to_owned(),
+                },
+                "library_add",
+            ),
+            (
+                Command::LibraryRemove {
+                    path: "C:/Wallpapers".to_owned(),
+                },
+                "library_remove",
+            ),
+        ];
+        for (command, tag) in cases {
+            let line = encode_line(&Request { id: 2, command }).expect("must encode");
+            assert!(line.contains(&format!("\"cmd\":\"{tag}\"")), "{line}");
+        }
+    }
+
+    #[test]
+    fn library_payload_serializes_as_json() {
+        let payload = Payload::Library {
+            folders: vec![LibraryFolder {
+                path: "C:/Wallpapers".to_owned(),
+                exists: true,
+                files: Some(3),
+            }],
+            total: Some(3),
+            errors: Vec::new(),
+        };
+        let line = encode_line(&payload).expect("must encode");
+        let value: serde_json::Value = serde_json::from_str(&line).expect("must be valid json");
+        assert_eq!(value["kind"], "library");
+        assert_eq!(value["folders"][0]["path"], "C:/Wallpapers");
+        assert_eq!(value["folders"][0]["exists"], true);
+        assert_eq!(value["folders"][0]["files"], 3);
+        assert_eq!(value["total"], 3);
+        assert!(value.get("errors").is_none(), "empty errors are omitted");
+    }
+
+    #[test]
+    fn library_list_payload_omits_scan_fields() {
+        let payload = Payload::Library {
+            folders: vec![LibraryFolder {
+                path: "C:/Wallpapers".to_owned(),
+                exists: false,
+                files: None,
+            }],
+            total: None,
+            errors: Vec::new(),
+        };
+        let line = encode_line(&payload).expect("must encode");
+        assert!(!line.contains("\"total\""), "{line}");
+        assert!(!line.contains("\"files\""), "{line}");
     }
 }

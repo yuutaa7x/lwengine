@@ -9,6 +9,11 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ### Added
 
+- `lwe library add|remove|list|scan` (M2, FR-1.3/FR-5.1): library folders live in
+  `[general] library`; paths must exist and be folders, duplicates are rejected,
+  and `scan` counts supported image/video files off the async threads. New files
+  are picked up by a manual scan; the watcher is not implemented yet. The IPC
+  protocol is now version 3.
 - Video wallpapers (M2, first slice): `lwe set video:<file>` plays MP4/MOV/WebM
   via a local `ffmpeg` process, loops seamlessly, and paces frames by timestamp.
 - Hardware video decoding (D3D11VA, `[media] hw_decode = "auto"`): pre-flighted

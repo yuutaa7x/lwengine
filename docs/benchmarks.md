@@ -22,10 +22,10 @@ Catat selalu: CPU, GPU, driver, OS build, resolusi, dan compositor (Linux).
 | --- | --- |
 | Tanggal | 2026-12-12 |
 | Build | `0.1.0` (commit M0) |
-| CPU | (isi) |
+| CPU | AMD Ryzen 5 7535HS with Radeon Graphics |
 | GPU | AMD Radeon(TM) Graphics (IntegratedGpu) |
-| Driver | (isi) |
-| OS | Windows (versi build: isi) |
+| Driver | 24.10.29.01-240714a-405988C-AMD-Software-Adrenalin-Edition |
+| OS | Windows 11 24H2 (build 26100.2605) |
 | Backend wgpu | Vulkan |
 | Resolusi | 1920x1080 |
 

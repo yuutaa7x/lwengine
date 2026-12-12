@@ -24,9 +24,12 @@ Known gaps (do not report these as new bugs):
 - Video decodes through an external `ffmpeg`/`ffprobe` process (ADR-0005): frames
   still come back through a pipe (no zero-copy path), there is no library
   watcher, and `lwe library` is still missing.
-- Playback CPU still misses the M2 target: 1080p30 software decode costs
-  ~35–39% of one core in total (lwed + ffmpeg) on an integrated GPU, against a
+- Playback CPU still misses the M2 target: 1080p60 with D3D11VA costs 25–28% of
+  one core in total (`lwed` ~18%, `ffmpeg` ~9%) on an integrated GPU, against a
   target of ≤ 8%. See `docs/benchmarks.md`.
+- The daemon's RSS is ~187 MB before any content renders (wgpu instance, two
+  devices across the Vulkan→DX12 rebind, driver heap) and ~197 MB with video,
+  against a target of ≤ 150 MB.
 - AVIF stills decode through `ffmpeg` as well (ADR-0006), so they are the only
   image format that needs it; PNG, JPEG, and WebP decode in-process.
 - DPI awareness V2 is set at runtime, not via manifest (M3).

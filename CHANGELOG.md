@@ -49,6 +49,11 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ### Changed
 
+- Hardware video decode is no longer limited to sources at least 1.5x taller
+  than the output. With the NV12 pipe the download to system memory is cheap
+  enough to win at 1:1 too: 1080p60 falls from 39.7–41.8% to 25.2–27.6% of one
+  core, and 1080p30 from 20.3–22.5% to 13.3–13.8% (`docs/benchmarks.md`).
+  `hw_decode = "off"` still forces software decoding.
 - Video frames reach the GPU as NV12 instead of RGBA: the CPU copies 1.5 bytes
   per pixel into two plane textures and the shader converts to RGB. Measured
   1080p30 software decode on one machine: 164% of one core before, 35–39%

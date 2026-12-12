@@ -184,15 +184,13 @@ pub fn probe(path: &Path, max_height: u32, hw: HwAccel) -> Result<VideoInfo, Med
     let source = (width, height);
     let (width, height) = scaled_size(source, max_height);
 
-    // Hardware decoding downloads every decoded frame to system memory before
-    // the CPU scale step, so it only pays off when the source is much larger
-    // than the output. Measured on a 4K file: hardware cut total CPU by half at
-    // 720p output, but was 10% slower for a 1080p source with no downscale.
-    const HW_DOWNSCALE_RATIO: f64 = 1.5;
-    let big_source = f64::from(source.1) / f64::from(height) >= HW_DOWNSCALE_RATIO;
+    // Hardware decoding downloads every frame to system memory before the scale
+    // filter and the pipe, so it must beat software decode end to end. It does,
+    // even with no downscale: 1080p30 costs 12.4-14.1% of one core with D3D11VA
+    // against 20.3-22.5% in software (`docs/benchmarks.md`). The probe in
+    // [`hwaccel_works`] keeps files the GPU cannot decode on the software path.
     let hwaccel = match hw {
         HwAccel::Off => None,
-        HwAccel::Auto if !big_source => None,
         HwAccel::Auto => hw_candidates()
             .iter()
             .copied()

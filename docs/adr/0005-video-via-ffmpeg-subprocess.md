@@ -52,8 +52,7 @@ Bad:
   with an actionable error ("install FFmpeg and put it on PATH…") while images
   and shaders keep working.
 - One extra copy per frame (kernel pipe → user buffer) versus in-process decode.
-- Hardware decode still pays a download to system memory, so it is only used
-  when the source is much larger than the output (see below).
+- Hardware decode still pays a download to system memory (see below).
 - A misbehaving `ffmpeg` binary is another process we must kill on shutdown; the
   decoder kills and reaps the child in `Drop`.
 
@@ -66,15 +65,22 @@ profile, no driver) silently falls back to software and the working decoder is
 recorded in `VideoInfo::hwaccel`.
 
 Because frames still have to come back to system memory for the pipe, hardware
-decode only wins when the decoded frame is much bigger than the delivered frame.
-`auto` therefore enables it only when `source_height / output_height >= 1.5`.
-On the test machine a 1080p source with no downscale was ~10% *slower* with
-hardware; the case it is meant for is 4K content on a smaller screen.
+decode was once enabled only when `source_height / output_height >= 1.5`: while
+the pipe carried RGBA, a 1080p source with no downscale was ~10% *slower* with
+hardware.
+
+That rule is gone. The pipe now carries NV12 (1.5 bytes per pixel, not 4), so
+the download is cheaper and hardware decode wins at 1:1 too: 1080p30 fell from
+20.3–22.5% to 13.3–13.8% of one core, and 1080p60 from 39.7–41.8% to
+25.2–27.6%. `auto` now tries the candidates for every file and keeps software
+decode only when the pre-flight probe fails.
 
 ## Measurements (Ryzen/AMD iGPU, 1920x1200, release build)
 
 Total CPU of `lwed` **plus** its `ffmpeg` child, averaged over 20 s. The child
 does the decode, so counting only `lwed` hides most of the cost.
+
+Measured while the pipe still carried RGBA (superseded, kept for history):
 
 | Content | Output | Decode | Total CPU |
 | --- | --- | --- | --- |
@@ -83,10 +89,11 @@ does the decode, so counting only `lwed` hides most of the cost.
 | 4K30 H.264 | 1280x720 | software | ~753% of one core |
 | 4K30 H.264 | 1280x720 | d3d11va | ~365% of one core |
 
-Hardware decode halves the 4K case but does not reach the M2 exit criteria
-(≤ 8% of a core for 1080p60), because the pipe download and the RGBA upload per
-frame now dominate. Next steps: zero-copy texture sharing instead of a pipe,
-YUV sampling on the GPU, and a staging ring buffer.
+With the NV12 pipe and frame pacing (`docs/benchmarks.md`): 1080p60 costs
+25.2–27.6% of one core with d3d11va and 39.7–41.8% in software. The M2 exit
+criteria (≤ 8%) are still missed, but the remaining cost is now `lwed` itself
+(~18% at 1080p60) rather than decode (~9%). Next steps: staging ring buffer,
+zero-copy texture sharing instead of a pipe, and cheaper per-frame upload.
 
 ## Revisit when
 

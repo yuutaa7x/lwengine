@@ -102,11 +102,15 @@ fondasi  win     media  beta   x11     wayland v1.0
 `ffmpeg` (ADR-0005), loop seamless, pacing per timestamp, auto-downscale
 `[media] max_height` (FR-2.9), upload ke tekstur yang dipakai ulang, dan HW decode
 D3D11VA dengan deteksi per file + fallback software, upload NV12 ke dua plane
-texture (konversi YUV→RGB di GPU), dan pacing worker ke fps sumber. Belum:
+texture (konversi YUV→RGB di GPU), dan pacing worker ke fps sumber. Aturan rasio
+1.5x untuk HW decode dihapus: dengan pipe NV12, HW decode menang juga saat 1:1
+(1080p60 turun dari 39.7–41.8% ke 25.2–27.6% satu core). Belum:
 staging ring buffer / zero-copy texture sharing, library watcher, `lwe library`,
 bench, serta target CPU/RSS di exit criteria. Hasil ukur terbaru ada di
-`docs/benchmarks.md`: 1080p30 software decode turun dari ~164% ke ~35–39% satu
-core, masih di atas target ≤ 8%; RSS ~195 MB, di atas target ≤ 150 MB.
+`docs/benchmarks.md`: 1080p60 total ~25–28% satu core (target ≤ 8%), sisa biaya
+ada di `lwed` sendiri (~18%), bukan di decode (~9%); RSS ~187 MB dengan gambar
+statis dan ~197 MB dengan video (target ≤ 150 MB), jadi baseline wgpu/driver yang
+harus diselidiki.
 
 **FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 

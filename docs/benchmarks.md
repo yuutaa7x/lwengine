@@ -73,9 +73,9 @@ bila probe berhasil):**
 | Sumber | Decode | ffmpeg | lwed | Total |
 | --- | --- | --- | --- | --- |
 | 1080p30 | software (`hw_decode = "off"`) | 12.3–13.3% | 8.0–9.2% | 20.3–22.5% |
-| 1080p30 | D3D11VA | 4.2–5.3% | 8.3–9.2% | 13.3–13.8% |
+| 1080p30 | D3D11VA | 3.6–5.0% | 7.9–8.8% | 11.6–13.3% |
 | 1080p60 | software | 20.7–22.2% | 17.8–21.0% | 39.7–41.8% |
-| 1080p60 | D3D11VA | 8.0–9.8% | 17.2–19.1% | 25.2–27.6% |
+| 1080p60 | D3D11VA | 5.3–6.9% | 14.3–14.5% | 20.7–21.4% |
 
 Catatan penting:
 
@@ -89,9 +89,11 @@ Catatan penting:
 - Versi NV12 tanpa pacing lebih boros daripada RGBA: buffer dipakai ulang, jadi
   pipe cepat kosong dan `ffmpeg` decode secepat CPU, bukan secepat playback.
   Pacing di worker video (`pace()` di `lwe-daemon`) menutup celah itu.
-- Sisa biaya kini ada di `lwed` sendiri: ~18% satu core pada 1080p60, padahal
-  decode (ffmpeg) hanya ~9%. Target M2 (total ≤ 8%) belum tercapai; yang perlu
-  diperiksa berikutnya adalah biaya upload per frame dan present di render loop.
+- Sisa biaya kini ada di `lwed` sendiri: ~14% satu core pada 1080p60, padahal
+  decode (ffmpeg) hanya ~6%. Present mode diubah dari AutoVsync ke Mailbox (pilih
+  dari capabilities, fallback Fifo) karena AutoVsync busy-wait pada driver ini;
+  itu menurunkan lwed dari ~18% ke ~14%. Target M2 (total ≤ 8%) belum tercapai;
+  yang perlu diperiksa berikutnya adalah biaya upload per frame (3 MB per frame).
 - RSS `lwed` ~187 MB dengan wallpaper gambar statis dan ~197 MB dengan video
   (stabil, tidak naik selama 25 detik). Jadi ~187 MB adalah baseline wgpu/driver
   sebelum konten apa pun, di atas target M2 (≤150 MB). Lihat catatan di bawah.

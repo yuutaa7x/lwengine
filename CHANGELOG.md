@@ -49,6 +49,10 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ### Changed
 
+- Surface present mode is now chosen from the adapter's capabilities, preferring
+  Mailbox and falling back to Fifo. AutoVsync busy-waits on some drivers and
+  burned ~4% of a core on the render thread; Mailbox removes that wait without
+  giving up vsync on drivers that only offer Fifo.
 - Hardware video decode is no longer limited to sources at least 1.5x taller
   than the output. With the NV12 pipe the download to system memory is cheap
   enough to win at 1:1 too: 1080p60 falls from 39.7–41.8% to 25.2–27.6% of one

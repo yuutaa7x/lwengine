@@ -10,8 +10,11 @@ authors.workspace = true
 
 [dependencies]
 image.workspace = true
+notify = "=8.2.1"
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 
 [lints]
 workspace = true

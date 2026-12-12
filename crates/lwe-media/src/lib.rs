@@ -4,10 +4,14 @@
 //! `ffmpeg` child process ([`video`]). Both hand frames to the render thread as
 //! tightly packed RGBA8, downscaled to the configured maximum height (FR-2.9).
 //! Decoding never runs on the render thread (INV-5).
+//!
+//! [`library`] keeps a cached index of the configured folders and watches them
+//! for new files (FR-1.3); it never decodes anything.
 
 use std::time::Duration;
 
 pub mod image;
+pub mod library;
 pub mod video;
 
 /// One decoded frame in tightly packed RGBA8.

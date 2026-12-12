@@ -63,7 +63,8 @@ fondasi  win     media  beta   x11     wayland v1.0
 **Status akhir M1**
 
 - Backend `win32` menempel ke `WorkerW` di belakang `SHELLDLL_DefView`; gaya window `WS_CHILD|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW`.
-- Gambar PNG/JPEG/WebP + shader WGSL dengan hot-reload; **AVIF belum** (menunggu decoder di `lwe-media`).
+- Gambar PNG/JPEG/WebP + shader WGSL dengan hot-reload; AVIF menyusul di M2
+  lewat `ffmpeg` (ADR-0006).
 - Deteksi restart shell + re-attach dengan backoff 250 ms → 2 s; surface mati tidak lagi memicu panic wgpu.
 - `lwe set`, `lwe pause`, `lwe resume`, `lwe reload`, `lwe status --json` berfungsi.
 - Keputusan teknis ada di ADR-0004; sisa verifikasi manual di `docs/manual-qa.md`.

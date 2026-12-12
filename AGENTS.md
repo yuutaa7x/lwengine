@@ -21,12 +21,14 @@ ADR-0005 (video).
 Known gaps (do not report these as new bugs):
 
 - Linux is still `headless`; x11/wayland backends are M4/M5.
-- Video decodes through an external `ffmpeg`/`ffprobe` process (ADR-0005): no
-  hardware decode, no library watcher, and `lwe library` is still missing.
+- Video decodes through an external `ffmpeg`/`ffprobe` process (ADR-0005): frames
+  still come back through a pipe (no zero-copy path), there is no library
+  watcher, and `lwe library` is still missing.
 - Playback CPU still misses the M2 target: 1080p30 software decode costs
   ~35–39% of one core in total (lwed + ffmpeg) on an integrated GPU, against a
   target of ≤ 8%. See `docs/benchmarks.md`.
-- AVIF is not decoded; PNG, JPEG, and WebP are.
+- AVIF stills decode through `ffmpeg` as well (ADR-0006), so they are the only
+  image format that needs it; PNG, JPEG, and WebP decode in-process.
 - DPI awareness V2 is set at runtime, not via manifest (M3).
 - Multi-monitor and mixed-DPI setups are untested — only a single-monitor machine
   has been used so far.

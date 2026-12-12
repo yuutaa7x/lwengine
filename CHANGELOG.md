@@ -20,6 +20,11 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   thread coalesces filesystem bursts into one event per 500 ms and stops within
   one 100 ms tick. It is a library module only; the daemon still uses manual
   scans.
+- AVIF stills (M2, FR-2.1): `.avif` files load like any other image, with or
+  without an alpha channel, and respect `[media] max_height` (FR-2.9). AVIF
+  decodes through the `ffmpeg` process the video path already uses, because the
+  `image` crate only ships an AVIF encoder; PNG, JPEG, and WebP stay in-process.
+  ADR-0006 records the trade-off.
 - Video wallpapers (M2, first slice): `lwe set video:<file>` plays MP4/MOV/WebM
   via a local `ffmpeg` process, loops seamlessly, and paces frames by timestamp.
 - Hardware video decoding (D3D11VA, `[media] hw_decode = "auto"`): pre-flighted
@@ -76,9 +81,9 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ### Known gaps
 
-- AVIF images are not decoded yet.
-- Video needs `ffmpeg`/`ffprobe` on `PATH`. The library watcher exists in
-  `lwe-media` but the daemon does not consume it yet, so new files still need a
-  manual `lwe library scan`.
+- AVIF is now decoded, but only when `ffmpeg`/`ffprobe` are on `PATH`.
+- Video and AVIF stills need `ffmpeg`/`ffprobe` on `PATH`. The library watcher
+  exists in `lwe-media` but the daemon does not consume it yet, so new files
+  still need a manual `lwe library scan`.
 - Multi-monitor and mixed-DPI setups are untested.
 - Linux (x11, wayland) still uses the headless backend.

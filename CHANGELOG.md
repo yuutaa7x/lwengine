@@ -43,6 +43,10 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   modes, and single-pass WGSL shader wallpapers with file hot-reload.
 - `lwe set`, `lwe pause`, `lwe resume`, and `lwe reload` commands, plus
   `lwe status --json` reporting attached monitors.
+- Frame-drop counter (NFR-3): `lwe status` (and `--json`) now reports
+  `frame drops`, counting decoded video frames discarded by the drop-oldest
+  backlog policy. `Snapshot` and IPC `Status` carry the value (protocol 3,
+  default 0 for older daemons).
 - Shell watchdog: an `explorer.exe` restart is detected within ~0.5 s and
   surfaces are rebuilt automatically.
 - ADR-0004 documents the Win32 attachment design, including its deviations.

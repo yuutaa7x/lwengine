@@ -66,8 +66,12 @@ impl Gpu {
     /// Returns `true` when a (re)bind happened and existing targets must be
     /// reset. The first call always creates them from the surface; later calls
     /// rebind only when the current adapter cannot present.
-    pub(crate) fn ensure_device(&mut self, surface: &wgpu::Surface<'static>) -> Result<bool, RenderError> {
-        let presents = |adapter: &wgpu::Adapter| !surface.get_capabilities(adapter).formats.is_empty();
+    pub(crate) fn ensure_device(
+        &mut self,
+        surface: &wgpu::Surface<'static>,
+    ) -> Result<bool, RenderError> {
+        let presents =
+            |adapter: &wgpu::Adapter| !surface.get_capabilities(adapter).formats.is_empty();
 
         if let (Some(adapter), Some(_)) = (self.adapter.as_ref(), self.device.as_ref()) {
             if presents(adapter) {
@@ -78,11 +82,12 @@ impl Gpu {
         // Find an adapter that can present to this surface.
         let mut found = None;
         for force_fallback_adapter in [false, true] {
-            let adapter = pollster::block_on(self.instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter,
-                compatible_surface: Some(surface),
-            }));
+            let adapter =
+                pollster::block_on(self.instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter,
+                    compatible_surface: Some(surface),
+                }));
             if let Some(adapter) = adapter {
                 if presents(&adapter) {
                     found = Some(adapter);
@@ -129,15 +134,21 @@ impl Gpu {
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
-        self.adapter.as_ref().expect("GPU adapter not initialized; call ensure_device first")
+        self.adapter
+            .as_ref()
+            .expect("GPU adapter not initialized; call ensure_device first")
     }
 
     pub fn device(&self) -> &wgpu::Device {
-        self.device.as_ref().expect("GPU device not initialized; call ensure_device first")
+        self.device
+            .as_ref()
+            .expect("GPU device not initialized; call ensure_device first")
     }
 
     pub fn queue(&self) -> &wgpu::Queue {
-        self.queue.as_ref().expect("GPU queue not initialized; call ensure_device first")
+        self.queue
+            .as_ref()
+            .expect("GPU queue not initialized; call ensure_device first")
     }
 
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {

@@ -320,12 +320,14 @@ fn print_payload(payload: &Payload, json: bool) {
             paused,
             assignments,
             attached,
+            frame_drops,
         } => {
             println!("lwed {version} (protocol {protocol})");
             println!("backend:    {backend}");
             println!("uptime:     {uptime_secs}s");
             println!("monitors:   {monitors}");
             println!("wallpapers: {assignments} assigned, {attached} rendering");
+            println!("frame drops:{frame_drops}");
             println!("paused:     {paused}");
             println!("config:     {config_path}");
         }

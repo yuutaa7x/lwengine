@@ -122,6 +122,9 @@ pub enum Payload {
         assignments: usize,
         /// Monitors whose desktop surface is attached and rendering.
         attached: usize,
+        /// Decoded video frames dropped by the drop-oldest backlog policy.
+        #[serde(default)]
+        frame_drops: u64,
     },
     Monitors {
         monitors: Vec<MonitorInfo>,

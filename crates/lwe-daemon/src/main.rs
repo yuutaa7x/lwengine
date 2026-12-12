@@ -250,6 +250,7 @@ async fn dispatch(state: &AppState, request: &Request) -> Response {
                 paused: snapshot.paused,
                 assignments: snapshot.assignments,
                 attached: snapshot.attached,
+                frame_drops: snapshot.frame_drops,
             }
         }
         Command::ListMonitors => Payload::Monitors {

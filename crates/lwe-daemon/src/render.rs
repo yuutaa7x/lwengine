@@ -93,6 +93,9 @@ pub struct Snapshot {
     pub assignments: usize,
     /// Monitors whose GPU surface exists and has content.
     pub attached: usize,
+    /// Number of decoded video frames dropped because a newer frame arrived
+    /// before the previous one was presented (drop-oldest backlog).
+    pub frame_drops: u64,
     /// Set when the render thread could not start.
     pub renderer_error: Option<String>,
 }
@@ -274,16 +277,20 @@ impl VideoPlayback {
     /// Newest decoded frame, discarding older backlog.
     ///
     /// The planes of a skipped frame go back to the decoder, so a backlog
-    /// costs no allocations later.
-    fn drain_latest(&self) -> Option<VideoFrame> {
-        let receiver = self.frames.as_ref()?;
+    /// costs no allocations later. Returns the number of frames dropped.
+    fn drain_latest(&self) -> (Option<VideoFrame>, u64) {
+        let Some(receiver) = self.frames.as_ref() else {
+            return (None, 0);
+        };
         let mut latest = None;
+        let mut dropped = 0u64;
         while let Ok(frame) = receiver.try_recv() {
             if let Some(previous) = latest.replace(frame) {
                 let _ = self.recycle.send((previous.luma, previous.chroma));
+                dropped += 1;
             }
         }
-        latest
+        (latest, dropped)
     }
 }
 
@@ -323,6 +330,7 @@ pub fn run(
         loads,
         snapshot,
         attached: BTreeMap::new(),
+        frame_drops: 0,
         cache: HashMap::new(),
         videos: HashMap::new(),
         shader_files: HashMap::new(),
@@ -397,6 +405,8 @@ struct State {
     loads: Sender<LoadJob>,
     snapshot: Arc<Mutex<Snapshot>>,
     attached: BTreeMap<MonitorId, SurfaceHandle>,
+    /// Decoded frames discarded by the drop-oldest policy (NFR-3).
+    frame_drops: u64,
     cache: HashMap<MonitorId, Cached>,
     videos: HashMap<MonitorId, VideoPlayback>,
     shader_files: HashMap<MonitorId, (PathBuf, SystemTime)>,
@@ -718,7 +728,9 @@ impl State {
             if now < playback.next_due {
                 continue;
             }
-            match playback.drain_latest() {
+            let (drained, dropped) = playback.drain_latest();
+            self.frame_drops += dropped;
+            match drained {
                 Some(frame) => {
                     // Stay on schedule; do not accumulate drift after a stall.
                     playback.next_due += playback.interval;
@@ -817,6 +829,7 @@ impl State {
             paused: self.paused,
             assignments,
             attached,
+            frame_drops: self.frame_drops,
             renderer_error: None,
         };
     }

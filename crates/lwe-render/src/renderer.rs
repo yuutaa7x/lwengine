@@ -83,14 +83,15 @@ impl Renderer {
             Gpu::with_instance(instance)
         } else {
             let compatible = surfaces.first().map(|(_, _, surface)| surface);
-            let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: compatible,
-            }))
-            .ok_or_else(|| {
-                RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
-            })?;
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: compatible,
+                }))
+                .ok_or_else(|| {
+                    RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
+                })?;
             let (device, queue) = pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("lwengine"),

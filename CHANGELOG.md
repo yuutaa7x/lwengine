@@ -7,7 +7,66 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ## [Unreleased]
 
+### Changed
+
+- Still images no longer use the GPU (NFR-4): the `win32` backend hands them to
+  the OS desktop wallpaper (`DisplayBackend::set_desktop_wallpaper`) and the
+  renderer keeps no GPU resources until content actually needs them. A static
+  wallpaper now costs 56 MB RSS and 0 MB of process GPU memory (was ~315 MB, all
+  of it driver memory for an idle device), and the device is released again when
+  every monitor is back on a still image. The user's wallpaper is restored when
+  other content takes over, on `lwe clear`, on clean shutdown, and on the next
+  start after a crash (ADR-0007).
+
+- GPU content asks wgpu for small allocator blocks (`MemoryHints::MemoryUsage`,
+  NFR-4). The default policy reserves device-memory blocks of ~128 MB, which
+  showed up as a ~120 MB jump on the first presented frame at 1080p. Measured
+  with the release `rss_probe_renderer` example on a self-owned 1920x1080
+  window (Windows 11 24H2, Radeon iGPU): shader 129 MB, still image 117 MB,
+  NV12 video frame 117 MB RSS. The window must be attached to the desktop shell
+  for end-to-end numbers; that step was not measurable on the test machine
+  because `explorer.exe` was not running, so `lwed`'s own RSS for video is not
+  confirmed yet.
+
+### Changed (continued)
+
+- The `lwed` video worker holds fewer decoded frames (NFR-4). Its channel to the
+  render thread went from 2 queued frames to 1, and its buffer pool from 4 plane
+  pairs to 2. `drain_latest` uploads only the newest frame, so the extra slots
+  were backlog that cost ~4.7 MB each at 1080p NV12 and was dropped unused.
+  Cap: at most 2 decoded frames in the worker instead of up to ~7. Measured
+  end-to-end A/B on the same machine and video (release `lwed`, 1920x1080 h264):
+  327.4 MB working set with the old values, 327.3 MB with the new ones. The render thread keeps
+  up at 30 fps, so the backlog never filled; the saving is headroom for slow
+  machines, not a measured drop.
+
+### Fixed
+
+- `Win32Window::window_handle` now reports the module instance (`hinstance`).
+  wgpu's Vulkan backend rejects a Win32 surface without it ("Vulkan requires
+  raw-window-handle's Win32::hinstance to be set"), so an instance built with
+  `WGPU_BACKEND=vulkan` could not create any surface; DX12 ignored the field.
+
+- `Renderer::attach` now configures the surface it creates. It built a
+  `SurfaceConfiguration` and stored it without calling `surface.configure`, so
+  the first present panicked with "Surface is not configured for presentation"
+  (wgpu 24.0.5). `Renderer::new` did configure, which is why only the attach
+  path was affected.
+
+- The wallpaper window now shows behind the desktop icons on Windows 11 24H2: the
+  backend parents it to the window that hosts `SHELLDLL_DefView` (`Progman`
+  there) instead of an empty top-level `WorkerW` that sits under `Progman`, where
+  nothing could see it. Verified with video on Windows 11 24H2.
+
 ### Added
+
+- `scripts/bundle-dlls.ps1` copies `lwed.exe` and `lwe.exe` into `dist/` with
+  every MSYS2 DLL they import (~112 files, FFmpeg included), so the GNU build
+  runs without `C:\msys64\mingw64\bin` on `PATH`. Without that folder Windows
+  shows a `System Error` dialog for a missing DLL (`swscale-10.dll`,
+  `libwinpthread-1.dll`, …) before `lwed` even starts. A static FFmpeg link was
+  tried and rejected: MSYS2's archives collide (duplicate `harfbuzz` and
+  `rust_eh_personality` symbols) and pull in a `-ldl` that mingw does not have.
 
 - `lwe library add|remove|list|scan` (M2, FR-1.3/FR-5.1): library folders live in
   `[general] library`; paths must exist and be folders, duplicates are rejected,
@@ -27,6 +86,7 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   ADR-0006 records the trade-off.
 - Video wallpapers (M2, first slice): `lwe set video:<file>` plays MP4/MOV/WebM
   via a local `ffmpeg` process, loops seamlessly, and paces frames by timestamp.
+- D3D12 video decode to texture (M2, `video-ffmpeg`): FFmpeg's D3D12VA decoder opens the DX12 device that wgpu already uses, so decoded NV12 frames live on the render device. The renderer wraps each frame's `ID3D12Resource` as a wgpu NV12 texture and reuses the render pipeline and bind-group layout across frames. No pixel copy, no shared-handle round trip. Falls back to CPU NV12 upload when D3D12VA is unavailable. Measured 5.5-7.3% of one core for 1080p60 (release build), inside NFR-2.
 - Hardware video decoding (D3D11VA, `[media] hw_decode = "auto"`): pre-flighted
   per file, used when the source is at least 1.5x taller than the output, and
   falls back to software silently. Measured total CPU for 4K30 at 720p: ~753%
@@ -47,6 +107,24 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   `frame drops`, counting decoded video frames discarded by the drop-oldest
   backlog policy. `Snapshot` and IPC `Status` carry the value (protocol 3,
   default 0 for older daemons).
+- In-process video decode (optional `video-ffmpeg` feature): `lwe-media` and
+  `lwe-daemon` now build against `ffmpeg-next` when `--features video-ffmpeg`
+  is given, decoding NV12 frames in-process (D3D11VA/DXVA2/VAAPI hardware
+  decode with software fallback) instead of spawning an `ffmpeg` process.
+  The default build keeps the subprocess path, so the workspace still builds
+  without FFmpeg development headers. Building the feature needs FFmpeg dev
+  libraries (MSYS2 `mingw-w64-x86_64-ffmpeg`) and `clang` for bindgen; on
+  recent clang the `__tile1024i` AVX-512 type must be blocklisted in
+  `ffmpeg-sys-next`'s build script (see docs).
+- Zero-copy video upload (Windows, `video-ffmpeg`): instead of copying 3 MB per
+  frame through the pipe and the GPU upload, the decode thread hands the frame's
+  D3D12 texture to the renderer, which imports it as a wgpu NV12 texture and
+  binds its plane views directly. Falls back to the NV12 upload path when the
+  backend is not DX12, the adapter lacks NV12 support, or hardware decode is
+  off. Two paths exist: the direct one (FFmpeg decodes on wgpu's device) and a
+  shared-handle one (FFmpeg's own device, NT handle + `OpenSharedHandle`, ~13 ms
+  per frame on this machine). The direct path is the one measured at 5.5-7.3%
+  of one core for 1080p60.
 - Shell watchdog: an `explorer.exe` restart is detected within ~0.5 s and
   surfaces are rebuilt automatically.
 - ADR-0004 documents the Win32 attachment design, including its deviations.
@@ -71,6 +149,10 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   only burns power.
 - Video targets are redrawn only when a new frame arrives, so a 30 fps source is
   presented 30 times per second instead of once per loop tick.
+- The render loop now wakes at the earlier of the fps cap, the next video frame
+  due time, or a 100 ms event-poll deadline, and throttles platform polling
+  (50 ms) and attach checks (250 ms). On a 1080p30 video this cut `lwed` CPU
+  from ~43% to ~16-20% of one core (debug build, single machine).
 
 ### Fixed
 
@@ -100,3 +182,52 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   still need a manual `lwe library scan`.
 - Multi-monitor and mixed-DPI setups are untested.
 - Linux (x11, wayland) still uses the headless backend.
+
+### Investigation notes (RSS, NFR-4)
+
+- The attach path used to panic with "Surface is not configured for
+  presentation". That was not a shell problem: `Renderer::attach` built a
+  `SurfaceConfiguration` and never called `surface.configure`. Fixed.
+- Two memory costs were found and addressed:
+  - the attach fallback called `enumerate_adapters`, and the DX12 backend pins
+    an `ID3D12Device` per adapter (wgpu issue #9932). Attach now requests only
+    an adapter that can present to the surface.
+  - the default allocator policy reserves ~128 MB blocks, which appeared as a
+    ~120 MB jump on the first frame at 1080p. `MemoryHints::MemoryUsage` removes
+    it.
+- Measured with `crates/lwe-render/examples/rss_probe_renderer` (release,
+  self-owned 1920x1080 window, Windows 11 24H2, Radeon iGPU): shader 129 MB,
+  still image 117 MB, NV12 video frame 117 MB RSS.
+
+- Measured end-to-end after starting `explorer.exe` (release `lwed`, Windows 11
+  24H2 build 26100.2605, Ryzen 5 7535HS / Radeon iGPU, one 1920x1200 monitor,
+  wgpu DX12, 20 s synthetic 1080p30 h264 clip, working set): daemon idle with no
+  wallpaper 21.5 MB, still image 60.8 MB, `shader:plasma` 315.7 MB, video 1080p
+  327.3-328.8 MB with `frame_drops = 0`. These numbers looked like NFR-4 (≤ 150
+  MB) failing for GPU content; the correction is below (the cause was the process
+  file name, not the engine).
+- Where the memory goes in the daemon (RSS at each step of `Renderer::attach`):
+  21.9 MB start, 40.5 MB after `create_surface`, 50.6 MB after the device,
+  **280.8 MB after `surface.configure`**, 310-328 MB once frames present. The
+  first present and the video decode buffers add little; the swapchain step is
+  the cost. It does not scale with surface size (halving to 960x600 gave the
+  same 280.8 MB) and it is identical on Vulkan (327.3 MB) and DX12.
+- The same `Renderer` in the same release build, given a normal window, stays at
+  112-118 MB; with a true `WS_CHILD` window under `Progman`, 136.8 MB. So the
+  extra ~190 MB appears only inside `lwed`, at the swapchain configuration step.
+- Cause found with `lwed --probe-attach`: **the process file name**. This test
+  machine has a rule outside the project that matches the exact, case-sensitive
+  name `lwed.exe` and adds ~190 MB during swapchain creation. The same binary
+  under any other name (`foo_probe.exe`, `lwed2.exe`, `k3j9.exe`) configures the
+  swapchain at 83-100 MB instead of 272-285 MB. Ruled out: our code (same bytes,
+  other name), injected DLLs (identical module lists), GPU memory (103.1 MB in
+  both), DX12 vs Vulkan, surface/window size, z-order, tokio, and logging.
+- With the daemon renamed, 1080p video holds a stable **120.2 MB** (20 samples
+  over 60 s, `frame_drops = 0`, CPU ~3.5% of one core): **NFR-4 is met** for
+  video. The earlier 327 MB numbers were distorted by the name-keyed factor.
+  Suspicion (unproven): a third-party capture/management agent running as SYSTEM
+  keeps a list with `lwed.exe` in it. Measure with another file name until that
+  agent is stopped or the machine is rebuilt.
+- `lwed --probe-attach[=main|thread|window|small|logged]` stays as the developer
+  probe for NFR-4; it runs one attach cycle, prints the working set per step, and
+  exits before the tokio runtime and logging start (`logged` adds them back).

@@ -9,6 +9,7 @@
 //! The daemon never blocks the render thread on IPC, decode, or disk I/O
 //! (INV-5), and exits within one frame of a shutdown request (INV-6/INV-11).
 
+mod probe;
 mod render;
 
 use std::path::{Path, PathBuf};
@@ -51,6 +52,18 @@ struct Args {
     /// Print detected monitors and exit (no IPC listener).
     #[arg(long)]
     once: bool,
+
+    /// Developer probe: run one attach cycle and print the working set at each
+    /// step, then exit without starting the daemon (NFR-4). Runs before the
+    /// tokio runtime and logging exist, so it can isolate their cost.
+    #[arg(
+        long,
+        value_name = "MODE",
+        num_args = 0..=1,
+        default_missing_value = "main",
+        value_parser = ["main", "thread", "window", "small", "logged"]
+    )]
+    probe_attach: Option<String>,
 }
 
 struct AppState {
@@ -60,16 +73,55 @@ struct AppState {
     commands: std_mpsc::Sender<RenderCommand>,
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
+fn main() {
+    let args = Args::parse();
+
+    if let Some(mode) = args.probe_attach.as_deref() {
+        let mode = match probe::Mode::parse(mode) {
+            Some(mode) => mode,
+            None => {
+                eprintln!("lwed: unknown probe mode {mode:?}");
+                std::process::exit(2);
+            }
+        };
+        let result = if mode == probe::Mode::Logged {
+            // Same as `main`, but with the daemon's logging stack initialized.
+            let paths = match ProjectPaths::resolve() {
+                Ok(paths) => paths,
+                Err(error) => {
+                    eprintln!("lwed: {error:#}");
+                    std::process::exit(1);
+                }
+            };
+            let _guard = logging::init(args.verbose, &paths.log_dir()).ok();
+            probe::run(probe::Mode::Main)
+        } else {
+            probe::run(mode)
+        };
+        if let Err(error) = result {
+            eprintln!("lwed: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("lwed: building the tokio runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = runtime.block_on(run(args)) {
         eprintln!("lwed: {error:#}");
         std::process::exit(1);
     }
 }
 
-async fn run() -> anyhow::Result<()> {
-    let args = Args::parse();
+async fn run(args: Args) -> anyhow::Result<()> {
     let paths = ProjectPaths::resolve().context("resolving per-user directories")?;
     let config_path = args.config.unwrap_or_else(|| paths.config_file());
 

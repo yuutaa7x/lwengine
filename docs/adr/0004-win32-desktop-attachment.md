@@ -25,10 +25,12 @@ Observed behavior on Windows 11 26100:
 
 ## Decision
 
-- **Parent window**: find `SHELLDLL_DefView`, take `FindWindowExW` of its parent
-  for the next `WorkerW`, and `SetParent` a `WS_CHILD` window into it. If no
-  `WorkerW` exists yet, send `0x052C` to `Progman` and re-enumerate. The
-  lookup is repeated on every attach/rebuild.
+- **Parent window**: find the window that hosts `SHELLDLL_DefView` and
+  `SetParent` a `WS_CHILD` window into it, inserted right after the icon view.
+  Sending `0x052C` to `Progman` first asks Explorer for the classic layout, where
+  that host is a top-level `WorkerW`; Windows 11 24H2 ignores it and keeps
+  `SHELLDLL_DefView` in `Progman`, which is then the parent. See the 2026-12-13
+  update below. The lookup is repeated on every attach/rebuild.
 - **Window styles**: `WS_CHILD | WS_VISIBLE`, `WS_EX_NOACTIVATE |
   WS_EX_TOOLWINDOW`, no caption, no `SetForegroundWindow`. `ShowWindow` uses
   `SW_SHOWNOACTIVATE`.
@@ -47,6 +49,24 @@ Observed behavior on Windows 11 26100:
   with `compatible_surface`. If the current adapter cannot present, the renderer
   rebinds (falling back to the software adapter) and existing targets are
   reconfigured; the daemon re-uploads cached content for every monitor.
+
+## Update 2026-12-13 — Windows 11 24H2
+
+The original lookup ("take the next top-level `WorkerW` after the host") is wrong
+on 24H2: `SHELLDLL_DefView` stays a child of `Progman`, no `WorkerW` is spawned
+for the wallpaper, and the empty top-level `WorkerW` windows all sit *below*
+`Progman` in the z-order. A window parented to one of them is drawn where nothing
+can see it — the desktop kept showing the user's wallpaper.
+
+Measured window tree on 24H2: `Progman` → `SHELLDLL_DefView` (icons),
+`SysListView32`, `SysHeader32`, then a full-size `WorkerW` child that paints the
+wallpaper. The parent is now the host of `SHELLDLL_DefView` (`Progman` here) and
+the window is inserted right after it, above the wallpaper painter and below the
+icons. Video is verified visible behind the icons after the change.
+
+GDI content in that window does not show, even though `WM_PAINT` arrives: the
+shell's wallpaper is composed above the window tree. Still images therefore use
+the OS wallpaper API (ADR-0007).
 
 ## Consequences
 

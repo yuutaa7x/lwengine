@@ -29,6 +29,18 @@ pub fn load_image(path: &Path) -> Result<Frame, MediaError> {
     load_image_capped(path, 0)
 }
 
+/// Write an RGBA8 buffer as a PNG file.
+///
+/// Used for still wallpapers that are handed to the OS desktop instead of the
+/// GPU: Windows and most desktop shells accept a PNG path directly.
+pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), MediaError> {
+    let image = ::image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| MediaError::Decode(format!("buffer does not match {width}x{height}")))?;
+    image
+        .save_with_format(path, ::image::ImageFormat::Png)
+        .map_err(|error| MediaError::Decode(format!("writing {}: {error}", path.display())))
+}
+
 /// Decode an image, downscaling so its height never exceeds `max_height`
 /// (FR-2.9). `0` keeps the native size; content is never upscaled.
 pub fn load_image_capped(path: &Path, max_height: u32) -> Result<Frame, MediaError> {
@@ -366,6 +378,17 @@ mod tests {
         let path = temp_png("small", 4, 3);
         let frame = load_image_capped(&path, 1080).expect("must decode");
         assert_eq!((frame.width, frame.height), (4, 3));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saved_png_round_trips() {
+        let frame = load_image(&temp_png("roundtrip", 6, 4)).expect("must decode");
+        let path = std::env::temp_dir().join(format!("lwe-media-{}-saved.png", std::process::id()));
+        save_png(&path, frame.width, frame.height, &frame.rgba).expect("must save");
+        let reloaded = load_image(&path).expect("must reload");
+        assert_eq!((reloaded.width, reloaded.height), (6, 4));
+        assert_eq!(reloaded.rgba, frame.rgba);
         let _ = std::fs::remove_file(path);
     }
 

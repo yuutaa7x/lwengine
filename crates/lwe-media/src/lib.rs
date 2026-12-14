@@ -1,8 +1,10 @@
 //! Frame sources for wallpapers.
 //!
 //! Still images are decoded in-process ([`image`]); video is decoded by a local
-//! `ffmpeg` child process ([`video`]). Both hand frames to the render thread as
-//! tightly packed RGBA8, downscaled to the configured maximum height (FR-2.9).
+//! `ffmpeg` child process ([`video`]) by default, or in-process through
+//! `ffmpeg-next` when the `video-ffmpeg` feature is enabled. Both hand frames
+//! to the render thread as tightly packed NV12, downscaled to the configured
+//! maximum height (FR-2.9).
 //! Decoding never runs on the render thread (INV-5).
 //!
 //! [`library`] keeps a cached index of the configured folders and watches them

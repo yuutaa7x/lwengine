@@ -1,50 +1,86 @@
 //! GPU instance, adapter, and device acquisition.
+#![allow(unsafe_code)]
 
 use crate::RenderError;
 
 /// Owned wgpu instance, plus an adapter/device/queue acquired lazily.
 ///
-/// The instance is created up front because surfaces must be created from the
-/// same instance that produced the adapter. The adapter and device are *not*
-/// created until [`Gpu::ensure_device`] is called with a surface: asking for an
-/// adapter before any window exists picks one that may not be able to present,
-/// and creating a device for it only to throw it away (see [`Gpu::rebind`])
-/// costs startup time and driver memory. Deferring keeps a single device alive.
+/// Every GPU resource is created on demand: the instance, then the adapter and
+/// device for the first surface that needs them. A daemon that only shows
+/// still images never creates any of them, which keeps the GPU driver's memory
+/// (a fixed ~200 MB on some integrated GPUs) out of the process. All of it can
+/// be dropped again with [`Gpu::release_device`] when no content needs the GPU.
 #[derive(Debug)]
 pub struct Gpu {
-    instance: wgpu::Instance,
+    instance: Option<wgpu::Instance>,
     adapter: Option<wgpu::Adapter>,
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
 }
 
 impl Gpu {
-    /// Create an instance only; the adapter and device follow on first attach.
+    /// Create an instance and a device that is not bound to any surface.
+    ///
+    /// Used by tools (the benchmark harness) that render offscreen and never
+    /// present to a window.
     pub fn new_blocking() -> Result<Self, RenderError> {
-        Self::new()
+        let mut gpu = Self::new()?;
+        gpu.ensure_instance();
+        gpu.ensure_device_without_surface()?;
+        Ok(gpu)
     }
 
-    /// Create an instance only; the adapter and device follow on first attach.
+    /// Holder with no GPU resources; everything follows on first use.
     pub fn new() -> Result<Self, RenderError> {
         Ok(Self {
-            instance: wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::PRIMARY,
-                ..Default::default()
-            }),
+            instance: None,
             adapter: None,
             device: None,
             queue: None,
         })
     }
 
-    /// Create from an existing instance; the adapter and device follow later.
+    /// Wrap an existing instance; the adapter and device follow later.
     pub fn with_instance(instance: wgpu::Instance) -> Self {
         Self {
-            instance,
+            instance: Some(instance),
             adapter: None,
             device: None,
             queue: None,
         }
+    }
+
+    /// Create the wgpu instance if it does not exist yet.
+    pub(crate) fn ensure_instance(&mut self) -> &wgpu::Instance {
+        self.instance.get_or_insert_with(|| {
+            wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::PRIMARY,
+                ..Default::default()
+            })
+        })
+    }
+
+    /// Pick an adapter that can render offscreen and create a device for it.
+    fn ensure_device_without_surface(&mut self) -> Result<(), RenderError> {
+        let instance = self.ensure_instance();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok_or_else(|| RenderError::NoAdapter("no GPU adapter is available".to_owned()))?;
+        self.create_device(adapter)
+    }
+
+    /// Drop the device, queue, adapter and instance.
+    ///
+    /// Surfaces created from the instance must be dropped first. The next
+    /// [`Gpu::ensure_device`] builds everything again from scratch.
+    pub(crate) fn release_device(&mut self) {
+        self.queue = None;
+        self.device = None;
+        self.adapter = None;
+        self.instance = None;
     }
 
     pub(crate) fn from_parts(
@@ -54,7 +90,7 @@ impl Gpu {
         queue: wgpu::Queue,
     ) -> Self {
         Self {
-            instance,
+            instance: Some(instance),
             adapter: Some(adapter),
             device: Some(device),
             queue: Some(queue),
@@ -82,8 +118,9 @@ impl Gpu {
         // Find an adapter that can present to this surface.
         let mut found = None;
         for force_fallback_adapter in [false, true] {
+            let instance = self.ensure_instance();
             let adapter =
-                pollster::block_on(self.instance.request_adapter(&wgpu::RequestAdapterOptions {
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                     power_preference: wgpu::PowerPreference::HighPerformance,
                     force_fallback_adapter,
                     compatible_surface: Some(surface),
@@ -95,23 +132,45 @@ impl Gpu {
                 }
             }
         }
-        let adapter = match found {
-            Some(adapter) => adapter,
-            None => self
-                .instance
+        let Some(adapter) = found else {
+            if let Some(adapter) = self
+                .ensure_instance()
                 .enumerate_adapters(wgpu::Backends::PRIMARY)
                 .into_iter()
                 .find(presents)
-                .ok_or_else(|| {
-                    RenderError::NoAdapter(
-                        "no GPU adapter can present to the wallpaper window".to_owned(),
-                    )
-                })?,
+            {
+                return self.finish_bind(adapter);
+            }
+            return Err(RenderError::NoAdapter(
+                "no GPU adapter can present to the wallpaper window".to_owned(),
+            ));
         };
+        self.finish_bind(adapter)
+    }
 
+    /// Create the device for `adapter` and record the bind.
+    fn finish_bind(&mut self, adapter: wgpu::Adapter) -> Result<bool, RenderError> {
+        self.create_device(adapter)?;
+        Ok(true)
+    }
+
+    fn create_device(&mut self, adapter: wgpu::Adapter) -> Result<(), RenderError> {
+        let features = if adapter
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+        {
+            wgpu::Features::TEXTURE_FORMAT_NV12
+        } else {
+            wgpu::Features::empty()
+        };
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("lwengine"),
+                required_features: features,
+                // NFR-4: the default allocator policy reserves large
+                // device-memory blocks (measured ~120 MB more at 1080p); a
+                // wallpaper prefers small blocks over peak throughput.
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
                 ..Default::default()
             },
             None,
@@ -121,16 +180,16 @@ impl Gpu {
         tracing::info!(
             adapter = %adapter.get_info().name,
             backend = ?adapter.get_info().backend,
-            "GPU bound to an adapter that can present to the wallpaper window"
+            "GPU device created"
         );
         self.adapter = Some(adapter);
         self.device = Some(device);
         self.queue = Some(queue);
-        Ok(true)
+        Ok(())
     }
 
-    pub fn instance(&self) -> &wgpu::Instance {
-        &self.instance
+    pub fn instance(&mut self) -> &wgpu::Instance {
+        self.ensure_instance()
     }
 
     pub fn adapter(&self) -> &wgpu::Adapter {
@@ -151,6 +210,11 @@ impl Gpu {
             .expect("GPU queue not initialized; call ensure_device first")
     }
 
+    /// True when a device exists and can be used for rendering.
+    pub fn has_device(&self) -> bool {
+        self.device.is_some()
+    }
+
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.adapter
             .as_ref()
@@ -164,5 +228,21 @@ impl Gpu {
                 driver_info: String::new(),
                 backend: wgpu::Backend::Empty,
             })
+    }
+
+    /// Raw `ID3D12Device` pointer of the wgpu device, for FFmpeg's D3D12VA
+    /// device context.
+    ///
+    /// `raw_device()` hands back the windows-rs wrapper; the COM pointer the
+    /// callers need is the one stored *inside* it, so take `as_raw()`.
+    #[cfg(windows)]
+    pub fn raw_d3d12_device(&self) -> Option<isize> {
+        use windows::core::Interface as _;
+        let device = self.device.as_ref()?;
+        unsafe {
+            device.as_hal::<wgpu::hal::dx12::Api, _, _>(|hal_dev| {
+                hal_dev.map(|d| d.raw_device().as_raw() as isize)
+            })
+        }
     }
 }

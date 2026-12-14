@@ -21,16 +21,28 @@ ADR-0005 (video).
 Known gaps (do not report these as new bugs):
 
 - Linux is still `headless`; x11/wayland backends are M4/M5.
-- Video decodes through an external `ffmpeg`/`ffprobe` process (ADR-0005): frames
-  still come back through a pipe (no zero-copy path), there is no library
-  watcher, and `lwe library` is still missing.
-- Playback CPU still misses the M2 target: 1080p60 with D3D11VA costs 20–22% of
-  one core in total (`lwed` ~14%, `ffmpeg` ~6%) on an integrated GPU, against a
-  target of ≤ 8%. See `docs/benchmarks.md`.
-- The daemon's RSS is ~187 MB before any content renders (single DX12 device +
-  driver heap) and ~197 MB with video, against a target of ≤ 150 MB. Lazy GPU
-  init (device dibuat hanya saat attach) menghapus rebind tetapi tidak menurunkan
-  angka; baseline driver ini.
+- Video decodes through an external `ffmpeg`/`ffprobe` process by default
+  (ADR-0005): frames still come back through a pipe (no zero-copy path), there
+  is no library watcher, and `lwe library` is still missing. An optional
+  in-process path exists behind the `video-ffmpeg` feature (`ffmpeg-next`), with
+  hardware decode (D3D11VA/DXVA2/VAAPI) and software fallback.
+- NFR-2 is met only on the zero-copy path (Windows + `video-ffmpeg` + D3D12VA +
+  release build): 5.5–7.3% of one core for 1080p60. Every other path still
+  misses it — the default subprocess path costs 20–22% of one core in total
+  (`lwed` ~14%, `ffmpeg` ~6%) for 1080p60 with D3D11VA. See
+  `docs/benchmarks.md`.
+- Memory is split by content kind (measured, see `docs/benchmarks.md`): a still
+  image is handed to the OS desktop wallpaper (`set_desktop_wallpaper`, ADR-0007)
+  with no GPU device at all, so RSS is ~56 MB with 0 MB of process GPU memory and
+  NFR-4 is met. Painting the image into our window does not work on Windows 11
+  24H2: the desktop wallpaper is composed above GDI child windows.
+  A video needs the GPU: ~413 MB RSS because the GPU driver maps ~261 MB into
+  the process the moment a device exists, before any of our textures. Stable
+  over time (no per-frame leak). NFR-4 is therefore not met for video on the
+  AMD integrated-GPU test machine; a plain wgpu window costs 244 MB there.
+- The zero-copy path assumes one subresource per frame: D3D12VA texture-array
+  mode (`AV_D3D12VA_FRAME_FLAG_TEXTURE_ARRAY`) is not handled yet.
+
 - AVIF stills decode through `ffmpeg` as well (ADR-0006), so they are the only
   image format that needs it; PNG, JPEG, and WebP decode in-process.
 - DPI awareness V2 is set at runtime, not via manifest (M3).
@@ -135,6 +147,11 @@ feasible.
 - Windows MSVC (VS Build Tools) is the primary path. `windows-gnu` also works,
   but `Cargo.lock` pins `socket2` to `0.6.3` because `0.6.6` does not compile for
   `windows-gnu`. Do not bump that pin without testing the GNU host.
+- A GNU build with `video-ffmpeg` imports ~112 MSYS2 DLLs and only starts when
+  `C:\msys64\mingw64\bin` is on `PATH`. To run the binary on its own, use
+  `scripts/bundle-dlls.ps1`; it writes `dist/` with the exes and their DLLs.
+  Missing DLLs show up as a Windows `System Error` dialog before `main` runs, so
+  no log line is written — check `ldd target/release/lwed.exe` first.
 - `wgpu` is pinned to 24.x on purpose (see ADR-0001). Upgrading is its own PR.
 
 ---
@@ -285,6 +302,14 @@ A task is done when all of the following are true:
 
 - The correct parent is the `WorkerW` that is a sibling *behind* the one containing `SHELLDLL_DefView`. Sending `0x052C` to `Progman` spawns it; enumeration is required because the layout differs across builds and after `explorer.exe` restart.
 - Explorer can recreate `WorkerW` at any time: resolution change, "Show desktop icons" toggle, shell update. Always verify the parent still exists, and re-parent on `ShellRestarted`.
+- Windows 11 24H2 ignores the `0x052C` trick: `SHELLDLL_DefView` stays a child of
+  `Progman`, and the empty top-level `WorkerW` windows sit *below* `Progman`, so
+  parenting to one of them hides the window. Parent to the window that hosts
+  `SHELLDLL_DefView` and insert right after it (`find_shell_host` in
+  `crates/lwe-platform/src/win32/mod.rs`).
+- On 24H2 GDI content of a child window is invisible on the desktop: the shell's
+  wallpaper is a composition layer above the HWND tree. A DXGI swapchain shows
+  there, GDI does not. Static images therefore go through the OS wallpaper API.
 - Use `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, no caption, and do not call `SetForegroundWindow`.
 - Per-monitor DPI awareness V2 must be set in the manifest, not at runtime, or mixed-DPI setups render blurry.
 - `wgpu` surface creation from a parented `HWND` works, but the surface must be recreated on resize and after re-parenting. Never cache a surface across an attach cycle.
@@ -304,6 +329,7 @@ A task is done when all of the following are true:
 **Media**
 
 - `ffmpeg-next` links against system libraries; build failures usually mean headers or pkg-config paths. Document the requirement and keep `video-ffmpeg` optional so the workspace builds without it.
+- Building with `video-ffmpeg` needs `clang` (for bindgen) and FFmpeg dev libraries. On Windows use MSYS2 (`mingw-w64-x86_64-ffmpeg`, `mingw-w64-x86_64-clang`) and set `PATH`/`PKG_CONFIG_PATH`/`LIBCLANG_PATH`. Recent clang (21+) generates an invalid `__tile1024i_str` binding from its AVX-512 headers; blocklist `__tile1024i` and `__tile1024i_str` in `ffmpeg-sys-next`'s `build.rs` until upstream fixes it.
 - Decoded frames often have non-tight strides and non-sRGB formats. Copy into a known layout before upload; account for row padding.
 - Variable-frame-rate video breaks naive "fps" pacing — use presentation timestamps.
 

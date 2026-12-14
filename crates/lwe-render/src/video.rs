@@ -61,10 +61,15 @@ pub struct Nv12Planes<'a> {
 #[derive(Debug)]
 pub struct YuvWallpaper {
     pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     params: wgpu::Buffer,
-    luma: wgpu::Texture,
-    chroma: wgpu::Texture,
+    sampler: wgpu::Sampler,
+    /// Plane textures owned by this wallpaper (CPU upload path).
+    luma: Option<wgpu::Texture>,
+    chroma: Option<wgpu::Texture>,
+    /// Imported shared texture (zero-copy path); kept alive for the bind group.
+    pub(crate) shared: Option<wgpu::Texture>,
     pub source_size: (u32, u32),
     pub target_size: (u32, u32),
     pub fit: Fit,
@@ -218,10 +223,158 @@ impl YuvWallpaper {
 
         Ok(Self {
             pipeline,
+            bind_group_layout: layout,
             bind_group,
             params,
-            luma: luma_texture,
-            chroma: chroma_texture,
+            sampler,
+            luma: Some(luma_texture),
+            chroma: Some(chroma_texture),
+            shared: None,
+            source_size: size,
+            target_size,
+            fit,
+        })
+    }
+
+    /// Build a wallpaper from an already-imported shared NV12 texture.
+    ///
+    /// The texture is kept alive by this wallpaper; its plane views are bound
+    /// directly, so no CPU upload happens.
+    pub fn from_shared(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        texture: wgpu::Texture,
+        size: (u32, u32),
+        fit: Fit,
+        target_size: (u32, u32),
+    ) -> Result<Self, RenderError> {
+        if size.0 % 2 != 0 || size.1 % 2 != 0 {
+            return Err(RenderError::Upload(format!(
+                "NV12 frame {}x{} must have even dimensions",
+                size.0, size.1
+            )));
+        }
+        let luma_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("video.shared.luma"),
+            aspect: wgpu::TextureAspect::Plane0,
+            ..Default::default()
+        });
+        let chroma_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("video.shared.chroma"),
+            aspect: wgpu::TextureAspect::Plane1,
+            ..Default::default()
+        });
+        let _t_views = std::time::Instant::now();
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("video.sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let shader = device.create_shader_module(wgpu::include_wgsl!("video.wgsl"));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("video.layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                plane_entry(1),
+                plane_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("video.params"),
+            size: (PARAMS_FLOATS * 4) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let values = params_for(fit, size, target_size);
+        queue.write_buffer(&params, 0, bytemuck::cast_slice(&values));
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("video.bind_group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&luma_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&chroma_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("video.pipeline.layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("video.pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Ok(Self {
+            pipeline,
+            bind_group_layout: layout,
+            bind_group,
+            params,
+            sampler,
+            luma: None,
+            chroma: None,
+            shared: Some(texture),
             source_size: size,
             target_size,
             fit,
@@ -233,6 +386,14 @@ impl YuvWallpaper {
     /// Returns `false` when the size changed, in which case the caller must
     /// build a new [`YuvWallpaper`].
     pub fn update(&self, queue: &wgpu::Queue, frame: Nv12Planes<'_>) -> bool {
+        // Shared (imported) textures are immutable: the caller replaces the
+        // whole wallpaper instead of updating in place.
+        if self.shared.is_some() {
+            return false;
+        }
+        let (Some(luma_tex), Some(chroma_tex)) = (&self.luma, &self.chroma) else {
+            return false;
+        };
         let Nv12Planes { size, luma, chroma } = frame;
         if size != self.source_size {
             return false;
@@ -243,8 +404,69 @@ impl YuvWallpaper {
         if chroma.len() != luma.len() / 2 {
             return false;
         }
-        write_plane(queue, &self.luma, size, luma);
-        write_plane(queue, &self.chroma, (size.0 / 2, size.1 / 2), chroma);
+        write_plane(queue, luma_tex, size, luma);
+        write_plane(queue, chroma_tex, (size.0 / 2, size.1 / 2), chroma);
+        true
+    }
+
+    /** Replace the imported shared texture in place, reusing the pipeline,
+     *  bind-group layout and sampler. Returns false if not on shared path
+     *  or the frame size changed. */
+    pub fn update_shared_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        texture: wgpu::Texture,
+        size: (u32, u32),
+        fit: Fit,
+        target_size: (u32, u32),
+    ) -> bool {
+        if self.shared.is_none() {
+            return false;
+        }
+        if size != self.source_size {
+            return false;
+        }
+        let luma_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("video.shared.luma"),
+            aspect: wgpu::TextureAspect::Plane0,
+            ..Default::default()
+        });
+        let chroma_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("video.shared.chroma"),
+            aspect: wgpu::TextureAspect::Plane1,
+            ..Default::default()
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("video.bind_group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&luma_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&chroma_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        if fit != self.fit || target_size != self.target_size {
+            let values = params_for(fit, size, target_size);
+            queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&values));
+            self.fit = fit;
+            self.target_size = target_size;
+        }
+        self.shared = Some(texture);
+        self.bind_group = bind_group;
         true
     }
 

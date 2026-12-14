@@ -10,6 +10,7 @@ mod gradient;
 mod offscreen;
 mod renderer;
 mod shader;
+mod shared;
 mod video;
 
 pub use fit::{FitTransform, fit_transform};

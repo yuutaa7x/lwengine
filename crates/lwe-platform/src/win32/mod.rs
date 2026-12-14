@@ -15,9 +15,11 @@
 //! so the daemon can rebuild surfaces instead of leaking dead ones.
 
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fmt;
 use std::num::NonZeroIsize;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -40,10 +42,11 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
     FindWindowW, GetClassNameW, GetClientRect, GetParent, GetWindowRect, IsWindow, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow, TranslateMessage,
-    WM_DISPLAYCHANGE, WM_ERASEBKGND, WNDCLASS_STYLES, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_VISIBLE,
+    PeekMessageW, RegisterClassW, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetParent,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE,
+    WNDCLASS_STYLES, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -101,7 +104,16 @@ impl Win32Window {
 impl HasWindowHandle for Win32Window {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         let hwnd = NonZeroIsize::new(self.hwnd.0 as isize).ok_or(HandleError::Unavailable)?;
-        let handle = Win32WindowHandle::new(hwnd);
+        let mut handle = Win32WindowHandle::new(hwnd);
+        // wgpu's Vulkan backend refuses a Win32 surface without the module
+        // instance ("Vulkan requires raw-window-handle's Win32::hinstance to be
+        // set"); DX12 ignores it. Leaving it unset made a Vulkan build unable to
+        // create any surface.
+        // SAFETY: `GetModuleHandleW(None)` only reads the module handle of the
+        // current executable and does not dereference user pointers.
+        if let Ok(module) = unsafe { GetModuleHandleW(None) } {
+            handle.hinstance = NonZeroIsize::new(module.0 as isize);
+        }
         // SAFETY: the window is owned by the backend for at least as long as
         // this borrow; destroying it requires `&mut Win32Backend`.
         Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
@@ -151,6 +163,8 @@ pub struct Win32Backend {
     class_registered: bool,
     last_shell_probe: Instant,
     shell_probe_paused_until: Option<Instant>,
+    /// Wallpaper to put back when still images stop being shown.
+    previous_wallpaper: Option<PathBuf>,
 }
 
 // SAFETY: the backend owns thread-affine `HWND`s. The daemon constructs it on
@@ -163,6 +177,7 @@ impl Win32Backend {
     /// Enable per-monitor DPI awareness and enumerate the current monitors.
     pub fn new() -> Result<Self, PlatformError> {
         enable_dpi_awareness();
+        restore_stale_wallpaper();
         let (monitors, rects) = enumerate_monitors()?;
         Ok(Self {
             monitors,
@@ -172,6 +187,7 @@ impl Win32Backend {
             class_registered: false,
             last_shell_probe: Instant::now(),
             shell_probe_paused_until: None,
+            previous_wallpaper: None,
         })
     }
 
@@ -268,6 +284,13 @@ impl Win32Backend {
     }
 }
 
+impl Drop for Win32Backend {
+    fn drop(&mut self) {
+        // INV-11: never leave the user with a wallpaper we switched in.
+        self.restore_desktop_wallpaper();
+    }
+}
+
 impl DisplayBackend for Win32Backend {
     fn name(&self) -> &'static str {
         "win32"
@@ -290,7 +313,7 @@ impl DisplayBackend for Win32Backend {
             .ok_or_else(|| PlatformError::UnknownMonitor(monitor.clone()))?;
 
         self.register_class()?;
-        let parent = find_workerw().ok_or_else(|| {
+        let parent = find_shell_host().ok_or_else(|| {
             PlatformError::Other(
                 "desktop shell not ready: neither WorkerW nor Progman was found".to_owned(),
             )
@@ -422,6 +445,143 @@ impl DisplayBackend for Win32Backend {
             .get(&surface)
             .map(|window| Arc::clone(window) as Arc<dyn NativeWindow>)
     }
+
+    /// Hand a still image to Explorer as the desktop wallpaper.
+    ///
+    /// Windows 11 24H2 paints the desktop wallpaper in the composition layer,
+    /// above the GDI content of the child windows we own, so a painted window
+    /// stays invisible there. Letting Explorer paint the still image keeps the
+    /// daemon free of a GPU device and its driver memory.
+    fn set_desktop_wallpaper(&mut self, image: &Path) -> Result<bool, PlatformError> {
+        if self.previous_wallpaper.is_none() {
+            // Recorded once, so switching between two still images does not
+            // overwrite the user's wallpaper with our own previous output.
+            self.previous_wallpaper =
+                current_wallpaper().filter(|path| !path.as_os_str().is_empty());
+            remember_wallpaper(self.previous_wallpaper.as_deref());
+        }
+        set_wallpaper(image)?;
+        Ok(true)
+    }
+
+    fn restore_desktop_wallpaper(&mut self) {
+        let Some(previous) = self.previous_wallpaper.take() else {
+            return;
+        };
+        if let Err(error) = set_wallpaper(&previous) {
+            tracing::warn!(path = %previous.display(), %error, "could not restore the desktop wallpaper");
+        }
+        remember_wallpaper(None);
+    }
+}
+
+/// Cache file that survives a crash, so the next start can put the user's
+/// wallpaper back even when the process was killed instead of shut down.
+fn wallpaper_backup_file() -> Option<PathBuf> {
+    lwe_core::paths::cache_dir()
+        .ok()
+        .map(|dir| dir.join(WALLPAPER_BACKUP_FILE))
+}
+
+/// Write (or clear) the remembered wallpaper path.
+fn remember_wallpaper(path: Option<&Path>) {
+    let Some(file) = wallpaper_backup_file() else {
+        return;
+    };
+    let result = match path {
+        Some(path) => {
+            if let Some(parent) = file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&file, path.to_string_lossy().as_bytes())
+        }
+        None => match std::fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    };
+    if let Err(error) = result {
+        tracing::debug!(path = %file.display(), %error, "cannot update the wallpaper backup");
+    }
+}
+
+/// Put back a wallpaper that a previous run switched in and never restored.
+fn restore_stale_wallpaper() {
+    let Some(file) = wallpaper_backup_file() else {
+        return;
+    };
+    let Ok(contents) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let previous = contents.trim();
+    if previous.is_empty() {
+        remember_wallpaper(None);
+        return;
+    }
+    match set_wallpaper(Path::new(previous)) {
+        Ok(()) => {
+            tracing::info!(path = %previous, "restored the desktop wallpaper from the last run")
+        }
+        Err(error) => {
+            tracing::warn!(path = %previous, %error, "cannot restore the desktop wallpaper")
+        }
+    }
+    remember_wallpaper(None);
+}
+
+/// Longest wallpaper path Windows reports, including the terminating NUL.
+const MAX_WALLPAPER_PATH: usize = 260;
+
+/// Cache file holding the wallpaper to restore after a crash.
+const WALLPAPER_BACKUP_FILE: &str = "wallpaper-backup.txt";
+
+/// Wallpaper currently shown by the shell, if it reports one.
+fn current_wallpaper() -> Option<PathBuf> {
+    let mut buffer = vec![0u16; MAX_WALLPAPER_PATH];
+    // SAFETY: the buffer is `MAX_WALLPAPER_PATH` UTF-16 units and the call is
+    // told its length, so Windows never writes past the end.
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            MAX_WALLPAPER_PATH as u32,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if ok.is_err() {
+        return None;
+    }
+    let end = buffer.iter().position(|unit| *unit == 0)?;
+    if end == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..end])))
+}
+
+/// Ask the shell to paint `path` on the desktop.
+fn set_wallpaper(path: &Path) -> Result<(), PlatformError> {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: the buffer is NUL terminated and outlives the call; Windows only
+    // reads it.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_ptr() as *mut c_void),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|error| {
+        PlatformError::Other(format!(
+            "setting the desktop wallpaper to {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 /// Find the surface handle that belongs to `monitor`, if any.
@@ -482,8 +642,7 @@ unsafe extern "system" fn wndproc(
             DISPLAY_CHANGED.store(true, Ordering::Relaxed);
             LRESULT(0)
         }
-        // The GPU surface owns the pixels; tell Windows not to paint.
-        WM_ERASEBKGND => LRESULT(1),
+
         // SAFETY: forwarding an unhandled message with the original arguments.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
@@ -501,12 +660,19 @@ fn pump_messages() {
     }
 }
 
-/// Find the `WorkerW` that sits behind the desktop icon layer.
+/// Find the desktop window that hosts the icon layer, `SHELLDLL_DefView`.
 ///
-/// Sending [`SPAWN_WORKERW_MESSAGE`] to `Progman` makes Explorer create it. The
-/// layout differs between Windows builds, so the search always walks the tree
-/// instead of assuming a fixed parent.
-fn find_workerw() -> Option<HWND> {
+/// Sending [`SPAWN_WORKERW_MESSAGE`] to `Progman` asks Explorer for the classic
+/// layout, where `SHELLDLL_DefView` moves into its own top-level `WorkerW` and
+/// that `WorkerW` becomes our parent.
+///
+/// Windows 11 24H2 ignores that request and keeps `SHELLDLL_DefView` as a child
+/// of `Progman`, with the wallpaper painter `WorkerW` as its sibling below it.
+/// Parenting to a top-level `WorkerW` there is wrong: those windows sit at the
+/// bottom of the desktop z-order, under `Progman`, so the wallpaper is drawn
+/// where nothing can see it. The parent must be the window that owns the icon
+/// layer, so the search returns whichever window that is.
+fn find_shell_host() -> Option<HWND> {
     let progman_class = wide("Progman");
     let progman = unsafe { FindWindowW(PCWSTR::from_raw(progman_class.as_ptr()), PCWSTR::null()) }
         .ok()
@@ -545,39 +711,22 @@ fn find_workerw() -> Option<HWND> {
     // pointer that outlives the `EnumWindows` call.
     let _ = unsafe {
         EnumWindows(
-            Some(find_shell_host),
+            Some(find_shell_host_proc),
             LPARAM(&mut context as *mut ShellSearch<'_> as isize),
         )
     };
 
-    if let Some(host) = shell_host {
-        let class = wide("WorkerW");
-        // SAFETY: the class buffer is live for the call; `host` is a valid window.
-        if let Ok(workerw) = unsafe {
-            FindWindowExW(
-                None,
-                Some(host),
-                PCWSTR::from_raw(class.as_ptr()),
-                PCWSTR::null(),
-            )
-        } {
-            if !workerw.is_invalid() {
-                return Some(workerw);
-            }
-        }
-    }
-
-    // Windows 11 keeps `SHELLDLL_DefView` under `Progman`; parenting to
-    // `Progman` and pushing the window to the bottom still puts it behind icons.
-    progman
+    // Classic layout: `SHELLDLL_DefView` lives in a dedicated `WorkerW`.
+    // Windows 11 24H2: it stays in `Progman`, which is then the parent.
+    shell_host.or(progman)
 }
 
 struct ShellSearch<'a> {
     result: &'a mut Option<HWND>,
 }
 
-unsafe extern "system" fn find_shell_host(window: HWND, lparam: LPARAM) -> BOOL {
-    // SAFETY: `lparam` was set by `find_workerw` to a live `ShellSearch`.
+unsafe extern "system" fn find_shell_host_proc(window: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` was set by `find_shell_host` to a live `ShellSearch`.
     let context = unsafe { &mut *(lparam.0 as *mut ShellSearch<'_>) };
     let class = wide("SHELLDLL_DefView");
     // SAFETY: probing a live top-level window for a child of known class.
@@ -731,10 +880,11 @@ fn place_window(hwnd: HWND, parent: HWND, rect: RECT) {
     // Sit directly below the icon layer, not at the bottom of the z-order.
     //
     // Windows 11 keeps `SHELLDLL_DefView` under `Progman` and paints the user's
-    // wallpaper in a full-size `WorkerW` sibling. Moving to `HWND_BOTTOM` puts
-    // us *under* that WorkerW, which is opaque, so the desktop keeps showing the
-    // old wallpaper. Inserting right after `SHELLDLL_DefView` keeps us above the
-    // wallpaper painter and below the icons.
+    // wallpaper in a full-size `WorkerW` child of `Progman`. Moving to
+    // `HWND_BOTTOM` puts us *under* that WorkerW, which is opaque, so the
+    // desktop keeps showing the old wallpaper. Inserting right after
+    // `SHELLDLL_DefView` keeps us above the wallpaper painter and below the
+    // icons.
     let class = wide("SHELLDLL_DefView");
     // SAFETY: `parent` is a live shell window; a missing child yields an error.
     let anchor = unsafe {

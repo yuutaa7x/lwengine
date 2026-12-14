@@ -94,6 +94,37 @@ Prasyarat: `ffmpeg` dan `ffprobe` ada di `PATH` (atau set `LWE_FFMPEG` /
 - [ ] Tanpa FFmpeg: `lwe set video:...` gagal dengan pesan yang menyebut FFmpeg,
       `image:` dan `shader:` tetap bekerja.
 
+### Jalur zero-copy D3D12 (`--features video-ffmpeg`, build `--release`)
+
+Target NFR-2: CPU ≤ 8% satu core untuk 1080p60 dengan HW decode.
+
+- [ ] Build: `cargo build --release -p lwe-daemon --features video-ffmpeg`
+      (butuh FFmpeg dev libs + clang, lihat AGENTS.md §11).
+- [ ] Log berisi `hwaccel="d3d12va"` dan tidak ada warning
+      `shared decode failed; falling back to CPU NV12`.
+- [ ] Ukur CPU: jalankan `lwed`, lalu bandingkan `TotalProcessorTime` proses
+      `lwed` dua kali dengan jeda 10–20 detik; selisih/durasi × 100 harus
+      ≤ 8 untuk sumber 1080p60. Tidak boleh ada proses `ffmpeg.exe` yang jalan.
+- [ ] `lwe status` → `frame drops` tetap kecil setelah 60 detik (tidak naik
+      terus).
+- [ ] Ganti wallpaper saat video berjalan → decoder lama berhenti, log tidak
+      menampilkan error import tekstur.
+- [ ] Wallpaper gambar statis tidak memakai GPU: Task Manager → tab Details →
+      kolom "GPU" untuk `lwed` = 0 MB (atau ~0%), dan log tidak berisi
+      `GPU device created`. Setelah video diganti gambar, log berisi
+      `released the GPU device; no content needs it`.
+- [ ] Gambar statis tampil sebagai wallpaper desktop Windows (ikon tetap di
+      atas), tajam saat di-downscale (`[media] max_height`). Di Windows 11
+      24H2 wallpaper desktop dilukis lapisan komposisi di atas jendela GDI,
+      jadi jalur ini memakai API wallpaper OS (ADR-0007), bukan melukis
+      jendela.
+- [ ] Ganti ke video lalu kembali ke gambar → wallpaper lama dipulihkan lalu
+      diganti gambar baru. `lwe clear --all` memulihkan wallpaper pengguna.
+- [ ] Hentikan `lwed` dengan Ctrl+C → wallpaper pengguna kembali dan
+      `wallpaper-backup.txt` di cache directory hilang. Setelah `taskkill /F`,
+      start berikutnya memulihkan wallpaper lewat file itu (log:
+      `restored the desktop wallpaper from the last run`).
+
 ## Linux — X11
 
 Target: KDE X11, XFCE, i3.

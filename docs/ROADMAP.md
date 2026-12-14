@@ -105,12 +105,28 @@ D3D11VA dengan deteksi per file + fallback software, upload NV12 ke dua plane
 texture (konversi YUV→RGB di GPU), dan pacing worker ke fps sumber. Aturan rasio
 1.5x untuk HW decode dihapus: dengan pipe NV12, HW decode menang juga saat 1:1
 (1080p60 turun dari 39.7–41.8% ke 25.2–27.6% satu core). Belum:
-staging ring buffer / zero-copy texture sharing, library watcher, `lwe library`,
-bench, serta target CPU/RSS di exit criteria. Hasil ukur terbaru ada di
-`docs/benchmarks.md`: 1080p60 total ~25–28% satu core (target ≤ 8%), sisa biaya
-ada di `lwed` sendiri (~18%), bukan di decode (~9%); RSS ~187 MB dengan gambar
-statis dan ~197 MB dengan video (target ≤ 150 MB), jadi baseline wgpu/driver yang
-harus diselidiki.
+library watcher, `lwe library`, dan bench.
+
+**Update (2026-12-13):** target CPU tercapai di jalur zero-copy. FFmpeg D3D12VA
+di-decode langsung pada device DX12 milik wgpu (`video-ffmpeg`, Windows), frame
+dibungkus sebagai tekstur NV12 wgpu tanpa salinan piksel. Build `--release`:
+1080p60 = 5,5–7,4% satu core, 1080p30 = 3,9% (target NFR-2 ≤ 8%). Frame drop 2
+saat start, tetap 2 setelah 60 detik.
+
+**Update (2026-12-13, memori):** device GPU sekarang dibuat malas. Wallpaper
+statis diserahkan ke wallpaper desktop OS
+(`DisplayBackend::set_desktop_wallpaper`) tanpa device sama sekali: RSS 56 MB,
+memori GPU proses 0 MB, CPU 0,4% — NFR-4 (≤ 150 MB) tercapai. Jendela wallpaper
+tetap dipasang di `Progman` untuk video/shader, dan wallpaper OS dipulihkan saat
+konten berganti atau `lwed` berhenti (ADR-0007). Device dilepas lagi saat semua monitor kembali statis. Video tetap
+butuh GPU: 413 MB RSS dan 497 MB memori GPU proses, karena driver APU ini
+memetakan ±261 MB ke proses tepat saat device dibuat (aplikasi wgpu polos dengan
+jendela sekuran layar: 244 MB). NFR-4 untuk video tidak tercapai di perangkat
+uji; rincian di `docs/benchmarks.md`.
+
+Yang belum: jalur default subprocess masih 20–22% untuk 1080p60, frame-drop
+≤ 0,5% untuk 10 menit belum diuji, dan pool surface decoder D3D12VA (~70–80 MB
+memori GPU) belum bisa dipangkas. Angka lengkap di `docs/benchmarks.md`.
 
 **FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 

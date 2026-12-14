@@ -25,6 +25,8 @@ use lwe_core::config::{Config, Fit, HwDecode, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
 use lwe_core::resolve::resolve_locator;
 use lwe_media::image::load_image_capped;
+#[cfg(all(windows, feature = "video-ffmpeg"))]
+use lwe_media::video::SharedFrame;
 use lwe_media::video::{self, HwAccel, VideoDecoder, VideoFrame, VideoInfo};
 use lwe_platform::{DisplayBackend, DisplayEvent, MonitorInfo, SurfaceHandle};
 use lwe_render::{Nv12Planes, Renderer, builtin_shader};
@@ -191,9 +193,31 @@ fn pace(next_due: &mut Instant, interval: Duration) {
     *next_due = (*next_due).max(Instant::now()) + interval;
 }
 
+/// Frames the decode worker may queue ahead of the render thread.
+///
+/// [`VideoPlayback::drain_latest`] only ever uploads the newest frame, so a
+/// deeper queue is pure backlog: every slot holds a full NV12 frame (~3.1 MB of
+/// luma + 1.6 MB of chroma at 1080p) and that frame is then thrown away. One
+/// slot still keeps the render thread fed while the worker decodes the next one.
+const FRAME_BACKLOG: usize = 1;
+
+/// Plane pairs the worker keeps for reuse, so steady playback allocates nothing.
+///
+/// Two pairs cover the frame being decoded plus the one on its way back from the
+/// render thread; a larger pool only adds resident NV12 frames.
+const RECYCLED_PLANES: usize = 2;
+
+/// A frame handed from the decode worker to the render thread.
+#[derive(Debug)]
+enum DecodedVideoFrame {
+    Cpu(VideoFrame),
+    #[cfg(all(windows, feature = "video-ffmpeg"))]
+    Shared(SharedFrame),
+}
+
 /// One monitor's video: a worker that decodes, and the pacing state.
 struct VideoPlayback {
-    frames: Option<Receiver<VideoFrame>>,
+    frames: Option<Receiver<DecodedVideoFrame>>,
     /// Plane buffers handed back to the worker after upload (no per-frame alloc).
     recycle: Sender<(Vec<u8>, Vec<u8>)>,
     stop: Arc<AtomicBool>,
@@ -204,12 +228,13 @@ struct VideoPlayback {
 
 impl VideoPlayback {
     /// Start (or restart) decoding `path` on a worker thread.
-    fn spawn(monitor: &MonitorId, path: PathBuf, info: VideoInfo) -> Self {
-        let (sender, receiver) = mpsc::sync_channel::<VideoFrame>(2);
+    fn spawn(monitor: &MonitorId, path: PathBuf, info: VideoInfo, device: Option<isize>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<DecodedVideoFrame>(FRAME_BACKLOG);
         let (recycle, recycled) = mpsc::channel::<(Vec<u8>, Vec<u8>)>();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_monitor = monitor.clone();
+        let worker_device = device;
         let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
         let interval = Duration::from_secs_f64(1.0 / fps);
         let worker = std::thread::Builder::new()
@@ -217,8 +242,16 @@ impl VideoPlayback {
             .spawn(move || {
                 let mut pool: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 let mut next_due = Instant::now();
+                #[cfg(all(windows, feature = "video-ffmpeg"))]
+                let mut shared_disabled = info.hwaccel != Some("d3d12va") || worker_device.is_none();
+                // Only the in-process decoder can decode on our GPU device.
+                let _ = worker_device;
                 while !worker_stop.load(Ordering::Relaxed) {
-                    let mut decoder = match VideoDecoder::open(&path, &info) {
+                    #[cfg(all(windows, feature = "video-ffmpeg"))]
+                    let opened = VideoDecoder::open(&path, &info, worker_device);
+                    #[cfg(not(all(windows, feature = "video-ffmpeg")))]
+                    let opened = VideoDecoder::open(&path, &info);
+                    let mut decoder = match opened {
                         Ok(decoder) => decoder,
                         Err(error) => {
                             tracing::warn!(monitor = %worker_monitor, %error, "cannot start video decoder");
@@ -230,7 +263,7 @@ impl VideoPlayback {
                             return;
                         }
                         while let Ok(buffers) = recycled.try_recv() {
-                            if pool.len() < 4 {
+                            if pool.len() < RECYCLED_PLANES {
                                 pool.push(buffers);
                             }
                         }
@@ -238,8 +271,53 @@ impl VideoPlayback {
                             Some((luma, chroma)) => (Some(luma), Some(chroma)),
                             None => (None, None),
                         };
-                        match decoder.next_frame_with(luma, chroma) {
-                            Ok(Some(frame)) => {
+                        // Try the zero-copy (shared texture) path first when a
+                        // hardware decoder is active; fall back to the CPU NV12
+                        // path otherwise. A failure on the shared path disables
+                        // it for the rest of this playback instead of stopping.
+                        let decoded = {
+                            #[cfg(all(windows, feature = "video-ffmpeg"))]
+                            {
+                                if info.hwaccel.is_some() && !shared_disabled {
+                                    match decoder.next_shared_frame() {
+                                        Ok(Some(shared)) => {
+                                            Some(Ok(DecodedVideoFrame::Shared(shared)))
+                                        }
+                                        Ok(None) => None,
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                monitor = %worker_monitor,
+                                                %error,
+                                                "shared decode failed; falling back to CPU NV12"
+                                            );
+                                            shared_disabled = true;
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    match decoder.next_frame_with(luma, chroma) {
+                                        Ok(Some(cpu)) => Some(Ok(DecodedVideoFrame::Cpu(cpu))),
+                                        Ok(None) => None,
+                                        Err(error) => Some(Err(error)),
+                                    }
+                                }
+                            }
+                            #[cfg(not(all(windows, feature = "video-ffmpeg")))]
+                            {
+                                match decoder.next_frame_with(luma, chroma) {
+                                    Ok(Some(cpu)) => Some(Ok(DecodedVideoFrame::Cpu(cpu))),
+                                    Ok(None) => None,
+                                    Err(error) => Some(Err(error)),
+                                }
+                            }
+                        };
+                        match decoded {
+                            None => break,
+                            Some(Err(error)) => {
+                                tracing::warn!(monitor = %worker_monitor, %error, "video decode failed");
+                                return;
+                            }
+                            Some(Ok(frame)) => {
                                 // Pace to the source rate. Without this the pipe
                                 // drains as fast as the CPU allows, so `ffmpeg`
                                 // decodes ahead of playback and only wastes power.
@@ -252,12 +330,6 @@ impl VideoPlayback {
                                 if sender.send(frame).is_err() {
                                     return;
                                 }
-                            }
-                            // End of stream: reopen for a seamless loop.
-                            Ok(None) => break,
-                            Err(error) => {
-                                tracing::warn!(monitor = %worker_monitor, %error, "video decode failed");
-                                return;
                             }
                         }
                     }
@@ -276,9 +348,9 @@ impl VideoPlayback {
 
     /// Newest decoded frame, discarding older backlog.
     ///
-    /// The planes of a skipped frame go back to the decoder, so a backlog
+    /// The planes of a skipped CPU frame go back to the decoder, so a backlog
     /// costs no allocations later. Returns the number of frames dropped.
-    fn drain_latest(&self) -> (Option<VideoFrame>, u64) {
+    fn drain_latest(&self) -> (Option<DecodedVideoFrame>, u64) {
         let Some(receiver) = self.frames.as_ref() else {
             return (None, 0);
         };
@@ -286,7 +358,10 @@ impl VideoPlayback {
         let mut dropped = 0u64;
         while let Ok(frame) = receiver.try_recv() {
             if let Some(previous) = latest.replace(frame) {
-                let _ = self.recycle.send((previous.luma, previous.chroma));
+                #[allow(irrefutable_let_patterns)]
+                if let DecodedVideoFrame::Cpu(prev) = previous {
+                    let _ = self.recycle.send((prev.luma, prev.chroma));
+                }
                 dropped += 1;
             }
         }
@@ -317,6 +392,11 @@ pub fn run(
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    // Falls back to the config directory when the cache directory cannot be
+    // resolved, so a still image still gets a usable file.
+    let wallpaper_file = lwe_core::paths::cache_dir()
+        .unwrap_or_else(|_| config_dir.clone())
+        .join(WALLPAPER_FILE);
 
     let backend = lwe_platform::detect().map_err(|error| error.to_string())?;
     tracing::info!(backend = backend.name(), "render backend ready");
@@ -326,6 +406,7 @@ pub fn run(
         renderer: Renderer::new(&[]).map_err(|error| error.to_string())?,
         config,
         config_dir,
+        wallpaper_file,
         commands,
         loads,
         snapshot,
@@ -338,6 +419,8 @@ pub fn run(
         last_hot_reload: Instant::now(),
         last_publish: Instant::now(),
         next_frame: Instant::now(),
+        last_poll: Instant::now(),
+        last_attach_check: Instant::now(),
         attach_retry_at: Instant::now(),
         attach_backoff: ATTACH_BACKOFF_MIN,
         frame_budget: Duration::from_millis(16),
@@ -356,8 +439,16 @@ pub fn run(
             Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
         }
 
-        state.poll_platform();
-        state.retry_attach();
+        // Throttle platform polling and attach checks; 50 ms is well within
+        // the shell-restart detection budget (target ~0.5 s).
+        if state.last_poll.elapsed() >= Duration::from_millis(50) {
+            state.poll_platform();
+            state.last_poll = Instant::now();
+        }
+        if state.last_attach_check.elapsed() >= Duration::from_millis(250) {
+            state.retry_attach();
+            state.last_attach_check = Instant::now();
+        }
         state.tick_videos();
         if !state.paused {
             state.renderer.render_all();
@@ -370,8 +461,22 @@ pub fn run(
 
         state.next_frame += state.frame_budget;
         let now = Instant::now();
-        if state.next_frame > now {
-            std::thread::sleep(state.next_frame - now);
+        // Wake at the earlier of the fps cap, the next video frame, or a
+        // 100 ms event-poll deadline. This avoids spinning at fps_cap when a
+        // video only needs 30 fps, and keeps shell-restart detection within
+        // ~100 ms.
+        let mut wake = state.next_frame;
+        for playback in state.videos.values() {
+            if playback.next_due < wake {
+                wake = playback.next_due;
+            }
+        }
+        let event_cap = now + Duration::from_millis(100);
+        if event_cap < wake {
+            wake = event_cap;
+        }
+        if wake > now {
+            std::thread::sleep(wake - now);
         } else {
             state.next_frame = now;
         }
@@ -391,6 +496,9 @@ pub fn run(
 const ATTACH_BACKOFF_MIN: Duration = Duration::from_millis(250);
 const ATTACH_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
+/// Name of the still image handed to the OS desktop wallpaper.
+const WALLPAPER_FILE: &str = "wallpaper.png";
+
 fn frame_budget(config: &Config) -> Duration {
     let fps = config.general.fps_cap.clamp(1, 240);
     Duration::from_secs_f64(1.0 / f64::from(fps))
@@ -401,6 +509,8 @@ struct State {
     renderer: Renderer,
     config: Config,
     config_dir: PathBuf,
+    /// Where still images are prepared for the OS desktop wallpaper.
+    wallpaper_file: PathBuf,
     commands: Receiver<Command>,
     loads: Sender<LoadJob>,
     snapshot: Arc<Mutex<Snapshot>>,
@@ -414,6 +524,10 @@ struct State {
     last_hot_reload: Instant,
     last_publish: Instant,
     next_frame: Instant,
+    /// Last time the platform was polled for events.
+    last_poll: Instant,
+    /// Last time attach completion was checked.
+    last_attach_check: Instant,
     /// When the next attach attempt may run after a failure.
     attach_retry_at: Instant,
     attach_backoff: Duration,
@@ -447,9 +561,19 @@ impl State {
                     // Any new content replaces a running video.
                     self.videos.remove(&monitor);
                     if let Loaded::Video { path, info } = loaded.as_ref() {
+                        // Zero-copy decode needs our device, so bring the GPU up
+                        // before the worker opens the decoder.
+                        if let Some(handle) = self.attached.get(&monitor).copied() {
+                            self.ensure_gpu_target(&monitor, handle);
+                        }
                         self.videos.insert(
                             monitor.clone(),
-                            VideoPlayback::spawn(&monitor, path.clone(), info.clone()),
+                            VideoPlayback::spawn(
+                                &monitor,
+                                path.clone(),
+                                info.clone(),
+                                self.renderer.raw_d3d12_device(),
+                            ),
                         );
                         tracing::info!(
                             monitor = %monitor,
@@ -548,6 +672,7 @@ impl State {
                 return;
             }
         }
+        self.release_desktop_wallpaper();
     }
 
     fn poll_platform(&mut self) {
@@ -577,9 +702,15 @@ impl State {
                     self.shader_files.remove(&monitor);
                 }
                 DisplayEvent::MonitorChanged(monitor) => {
-                    if let Some(handle) = self.attached.get(&monitor.id) {
-                        if let Err(error) = self.renderer.resize(handle.0, monitor.size_px) {
-                            tracing::warn!(monitor = %monitor.id, %error, "failed to resize");
+                    if let Some(handle) = self.attached.get(&monitor.id).copied() {
+                        let _ = self.backend.resize_surface(handle, monitor.size_px);
+                        if self.renderer.has_target(handle.0) {
+                            if let Err(error) = self.renderer.resize(handle.0, monitor.size_px) {
+                                tracing::warn!(monitor = %monitor.id, %error, "failed to resize");
+                            }
+                        } else {
+                            // Still image: repaint at the new size.
+                            self.upload(&monitor.id);
                         }
                     } else {
                         self.attach_pending();
@@ -597,6 +728,30 @@ impl State {
             let _ = self.backend.destroy_surface(handle);
         }
         self.attach_pending();
+    }
+
+    /// Make sure the GPU renderer owns a surface for `monitor`.
+    ///
+    /// Surfaces are created only when content needs the GPU: still images are
+    /// painted by the platform backend and keep the process free of a GPU
+    /// device. Returns `false` when the surface cannot be created.
+    fn ensure_gpu_target(&mut self, monitor: &MonitorId, handle: SurfaceHandle) -> bool {
+        if self.renderer.has_target(handle.0) {
+            return true;
+        }
+        let Some(window) = self.backend.native_window(handle) else {
+            return false;
+        };
+        match self.renderer.attach(handle.0, window) {
+            Ok(()) => {
+                tracing::info!(monitor = %monitor, "GPU surface attached");
+                true
+            }
+            Err(error) => {
+                tracing::warn!(monitor = %monitor, %error, "failed to create a GPU surface");
+                false
+            }
+        }
     }
 
     /// Retry attaching monitors that have no surface yet.
@@ -630,9 +785,10 @@ impl State {
         }
     }
 
-    /// Create any missing surfaces and re-upload cached content.
+    /// Create any missing wallpaper windows and re-upload cached content.
     ///
-    /// Returns `true` when every monitor has a surface.
+    /// No GPU surface is created here; see [`Self::ensure_gpu_target`].
+    /// Returns `true` when every monitor has a window.
     fn attach_pending(&mut self) -> bool {
         let monitors = match self.backend.monitors() {
             Ok(monitors) => monitors,
@@ -643,13 +799,7 @@ impl State {
         };
         let mut complete = true;
         for monitor in monitors {
-            if let Some(handle) = self.attached.get(&monitor.id) {
-                // Only touch the surface when the size really changed: a
-                // configure on a window the shell just destroyed is a wgpu
-                // validation error.
-                if self.renderer.target_size(handle.0) != Some(monitor.size_px) {
-                    let _ = self.renderer.resize(handle.0, monitor.size_px);
-                }
+            if self.attached.contains_key(&monitor.id) {
                 continue;
             }
             let handle = match self.backend.create_surface(&monitor.id) {
@@ -660,31 +810,10 @@ impl State {
                     continue;
                 }
             };
-            match self.backend.native_window(handle) {
-                Some(window) => match self.renderer.attach(handle.0, window) {
-                    Ok(()) => {
-                        self.attached.insert(monitor.id.clone(), handle);
-                        let _ = self.renderer.resize(handle.0, monitor.size_px);
-                        // Attaching can force the renderer onto another adapter,
-                        // which drops content already applied to other monitors.
-                        let targets: Vec<MonitorId> = self.attached.keys().cloned().collect();
-                        for target in targets {
-                            self.upload(&target);
-                        }
-                        tracing::info!(monitor = %monitor.id, "surface attached");
-                    }
-                    Err(error) => {
-                        tracing::warn!(monitor = %monitor.id, %error, "failed to create a GPU surface");
-                        let _ = self.backend.destroy_surface(handle);
-                        complete = false;
-                    }
-                },
-                // Headless backend: keep the handle for bookkeeping but there
-                // is no GPU surface to draw into.
-                None => {
-                    self.attached.insert(monitor.id.clone(), handle);
-                }
-            }
+            self.attached.insert(monitor.id.clone(), handle);
+            tracing::info!(monitor = %monitor.id, "wallpaper window attached");
+            // Content may already be cached (e.g. after a shell restart).
+            self.upload(&monitor.id);
         }
         complete
     }
@@ -696,20 +825,90 @@ impl State {
         let Some(cached) = self.cache.get(monitor) else {
             return;
         };
-        let result = match cached.loaded.as_ref() {
+        let loaded = Arc::clone(&cached.loaded);
+        let fit = cached.fit;
+        match loaded.as_ref() {
             Loaded::Image {
                 width,
                 height,
                 rgba,
-            } => self
-                .renderer
-                .set_image(handle.0, (*width, *height), rgba, cached.fit),
-            Loaded::Shader { source, .. } => self.renderer.set_shader(handle.0, source),
+            } => self.apply_image(monitor, handle, (*width, *height), rgba, fit),
+            Loaded::Shader { source, .. } => {
+                if self.ensure_gpu_target(monitor, handle) {
+                    if let Err(error) = self.renderer.set_shader(handle.0, source) {
+                        tracing::warn!(monitor = %monitor, %error, "failed to apply wallpaper");
+                    }
+                }
+            }
             // Frames arrive through `tick_videos`; nothing to upload yet.
-            Loaded::Video { .. } => Ok(()),
-        };
-        if let Err(error) = result {
-            tracing::warn!(monitor = %monitor, %error, "failed to apply wallpaper");
+            Loaded::Video { .. } => {}
+        }
+        self.release_desktop_wallpaper();
+    }
+
+    /// Put the user's wallpaper back when no monitor shows a still image.
+    ///
+    /// The desktop wallpaper is global, so it stays only while at least one
+    /// monitor displays a still image (INV-11).
+    fn release_desktop_wallpaper(&mut self) {
+        let still_in_use = self
+            .cache
+            .values()
+            .any(|cached| matches!(cached.loaded.as_ref(), Loaded::Image { .. }));
+        if !still_in_use {
+            self.backend.restore_desktop_wallpaper();
+        }
+    }
+
+    /// Show a still image without a GPU device.
+    ///
+    /// The image is handed to the OS desktop when the backend has a wallpaper
+    /// API; only backends without one fall back to the GPU renderer. A still
+    /// image never animates, so paying for a device and a swapchain would only
+    /// cost memory (NFR-4).
+    fn apply_image(
+        &mut self,
+        monitor: &MonitorId,
+        handle: SurfaceHandle,
+        size: (u32, u32),
+        rgba: &[u8],
+        fit: Fit,
+    ) {
+        self.renderer.detach(handle.0);
+        if self.show_as_desktop_wallpaper(size, rgba) {
+            self.renderer.release_gpu_if_idle();
+            return;
+        }
+        if self.ensure_gpu_target(monitor, handle) {
+            if let Err(error) = self.renderer.set_image(handle.0, size, rgba, fit) {
+                tracing::warn!(monitor = %monitor, %error, "failed to apply wallpaper");
+            }
+        }
+        self.renderer.release_gpu_if_idle();
+    }
+
+    /// Write the still image to the cache and let the OS paint the desktop.
+    ///
+    /// Returns `false` when the backend has no wallpaper API or the file cannot
+    /// be written; the caller then uses the GPU path.
+    fn show_as_desktop_wallpaper(&mut self, size: (u32, u32), rgba: &[u8]) -> bool {
+        if let Some(parent) = self.wallpaper_file.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                tracing::warn!(path = %parent.display(), %error, "cannot create the cache directory");
+                return false;
+            }
+        }
+        if let Err(error) = lwe_media::image::save_png(&self.wallpaper_file, size.0, size.1, rgba) {
+            tracing::warn!(path = %self.wallpaper_file.display(), %error, "cannot write the wallpaper image");
+            return false;
+        }
+        match self.backend.set_desktop_wallpaper(&self.wallpaper_file) {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(%error, "cannot set the desktop wallpaper");
+                false
+            }
         }
     }
 
@@ -719,7 +918,7 @@ impl State {
             return;
         }
         let monitors: Vec<MonitorId> = self.videos.keys().cloned().collect();
-        let mut ready: Vec<(MonitorId, VideoFrame)> = Vec::new();
+        let mut ready: Vec<(MonitorId, DecodedVideoFrame)> = Vec::new();
         let now = Instant::now();
         for monitor in monitors {
             let Some(playback) = self.videos.get_mut(&monitor) else {
@@ -748,25 +947,45 @@ impl State {
                 .get(&monitor)
                 .map(|cached| cached.fit)
                 .unwrap_or(Fit::Cover);
-            let VideoFrame {
-                width,
-                height,
-                luma,
-                chroma,
-            } = frame;
-            if let Some(handle) = self.attached.get(&monitor) {
-                let planes = Nv12Planes {
-                    size: (width, height),
-                    luma: &luma,
-                    chroma: &chroma,
-                };
-                if let Err(error) = self.renderer.update_video(handle.0, planes, fit) {
-                    tracing::warn!(monitor = %monitor, %error, "failed to upload a video frame");
+            if let Some(handle) = self.attached.get(&monitor).copied() {
+                if !self.renderer.has_target(handle.0) && !self.ensure_gpu_target(&monitor, handle)
+                {
+                    continue;
                 }
-            }
-            // Give the planes back so the decoder does not allocate again.
-            if let Some(playback) = self.videos.get(&monitor) {
-                let _ = playback.recycle.send((luma, chroma));
+                match frame {
+                    DecodedVideoFrame::Cpu(cpu) => {
+                        let VideoFrame {
+                            width,
+                            height,
+                            luma,
+                            chroma,
+                        } = cpu;
+                        let planes = Nv12Planes {
+                            size: (width, height),
+                            luma: &luma,
+                            chroma: &chroma,
+                        };
+                        if let Err(error) = self.renderer.update_video(handle.0, planes, fit) {
+                            tracing::warn!(monitor = %monitor, %error, "failed to upload a video frame");
+                        }
+                        if let Some(playback) = self.videos.get(&monitor) {
+                            let _ = playback.recycle.send((luma, chroma));
+                        }
+                    }
+                    #[cfg(all(windows, feature = "video-ffmpeg"))]
+                    DecodedVideoFrame::Shared(shared) => {
+                        if let Err(error) = self.renderer.set_video_shared(
+                            handle.0,
+                            shared.width,
+                            shared.height,
+                            shared.handle,
+                            shared.resource_ptr,
+                            fit,
+                        ) {
+                            tracing::warn!(monitor = %monitor, %error, "failed to import a shared video frame");
+                        }
+                    }
+                }
             }
         }
     }

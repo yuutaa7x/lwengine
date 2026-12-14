@@ -13,3 +13,6 @@ Thumbs.db
 # Logs & local scratch
 *.log
 /tmp/
+
+# Bundled Windows runtime (scripts/bundle-dlls.ps1)
+/dist/

@@ -22,5 +22,8 @@ lwe-render.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
+[features]
+video-ffmpeg = ["lwe-media/video-ffmpeg"]
+
 [lints]
 workspace = true

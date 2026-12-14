@@ -80,7 +80,9 @@ impl Renderer {
         // has to be thrown away later. Surfaces passed in here are configured
         // eagerly from a freshly created device.
         let gpu = if surfaces.is_empty() {
-            Gpu::with_instance(instance)
+            // No window yet: keep no GPU resources at all. A still wallpaper
+            // is painted by the platform backend and never needs a device.
+            Gpu::new()?
         } else {
             let compatible = surfaces.first().map(|(_, _, surface)| surface);
             let adapter =
@@ -92,9 +94,23 @@ impl Renderer {
                 .ok_or_else(|| {
                     RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
                 })?;
+            let features = if adapter
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
+            {
+                wgpu::Features::TEXTURE_FORMAT_NV12
+            } else {
+                wgpu::Features::empty()
+            };
             let (device, queue) = pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("lwengine"),
+                    required_features: features,
+                    // NFR-4: the default allocator policy reserves large
+                    // device-memory blocks (~192 MB measured at 1080p on an
+                    // integrated GPU). A wallpaper needs low memory far more
+                    // than peak throughput, so ask for small blocks.
+                    memory_hints: wgpu::MemoryHints::MemoryUsage,
                     ..Default::default()
                 },
                 None,
@@ -161,6 +177,8 @@ impl Renderer {
         }
 
         let config = configure_surface(self.gpu.adapter(), &surface, window.size())?;
+        // A surface that is never configured panics on the first present
+        // ("Surface is not configured for presentation").
         surface.configure(self.gpu.device(), &config);
         self.targets.insert(
             key,
@@ -184,6 +202,25 @@ impl Renderer {
         self.targets.clear();
     }
 
+    /// Drop every surface and the GPU device when no monitor needs the GPU.
+    ///
+    /// Called after still images are painted by the platform backend: the GPU
+    /// device costs a fixed amount of driver memory (a few hundred MB on some
+    /// integrated GPUs), so it does not stay alive for content that never uses
+    /// it. Returns `true` when a device was released.
+    pub fn release_gpu_if_idle(&mut self) -> bool {
+        if self.targets.values().any(|target| target.content.is_some()) {
+            return false;
+        }
+        let had_device = self.gpu.has_device();
+        self.targets.clear();
+        self.gpu.release_device();
+        if had_device {
+            tracing::info!("released the GPU device; no content needs it");
+        }
+        had_device
+    }
+
     pub fn has_target(&self, key: u64) -> bool {
         self.targets.contains_key(&key)
     }
@@ -196,6 +233,18 @@ impl Renderer {
 
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.gpu.adapter_info()
+    }
+
+    /// Raw D3D12 device pointer (if the active adapter is DX12), for zero-copy
+    /// decode. Returns `None` otherwise.
+    #[cfg(windows)]
+    pub fn raw_d3d12_device(&self) -> Option<isize> {
+        self.gpu.raw_d3d12_device()
+    }
+
+    #[cfg(not(windows))]
+    pub fn raw_d3d12_device(&self) -> Option<isize> {
+        None
     }
 
     /// True when at least one target needs a new frame every tick.
@@ -301,6 +350,67 @@ impl Renderer {
             }
         }
         self.set_video(key, frame, fit)
+    }
+
+    /// Import a shared (zero-copy) NV12 frame and make it the content of `key`.
+    pub fn set_video_shared(
+        &mut self,
+        key: u64,
+        width: u32,
+        height: u32,
+        handle: isize,
+        resource_ptr: isize,
+        fit: Fit,
+    ) -> Result<(), RenderError> {
+        let texture = if resource_ptr != 0 {
+            crate::shared::import_raw_d3d12_texture(self.gpu.device(), width, height, resource_ptr)?
+        } else {
+            crate::shared::import_shared_texture(self.gpu.device(), width, height, handle)?
+        };
+        let target = self
+            .targets
+            .get_mut(&key)
+            .ok_or(RenderError::UnknownTarget(key))?;
+        let target_size = (target.config.width, target.config.height);
+        let format = target.config.format;
+        let mut texture = Some(texture);
+        let reused = if let Some(Content::Video(video)) = target.content.as_mut() {
+            if video.shared.is_some() && video.source_size == (width, height) {
+                if let Some(t) = texture.take() {
+                    video.update_shared_texture(
+                        self.gpu.device(),
+                        self.gpu.queue(),
+                        t,
+                        (width, height),
+                        fit,
+                        target_size,
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if reused {
+            target.dirty = true;
+            return Ok(());
+        }
+        let texture = texture.expect("texture not consumed");
+        let video = YuvWallpaper::from_shared(
+            self.gpu.device(),
+            self.gpu.queue(),
+            format,
+            texture,
+            (width, height),
+            fit,
+            target_size,
+        )?;
+        target.content = Some(Content::Video(video));
+        target.dirty = true;
+        Ok(())
     }
 
     /// Compile `source` and make it the content of `key`.

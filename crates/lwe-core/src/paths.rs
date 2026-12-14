@@ -69,6 +69,11 @@ pub fn log_dir() -> Result<PathBuf, PathsError> {
     Ok(ProjectPaths::resolve()?.log_dir())
 }
 
+/// Directory for derived files such as the prepared desktop wallpaper PNG.
+pub fn cache_dir() -> Result<PathBuf, PathsError> {
+    Ok(ProjectPaths::resolve()?.cache_dir().clone())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PathsError {
     #[error(

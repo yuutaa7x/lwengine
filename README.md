@@ -193,7 +193,8 @@ Prinsip yang dijaga ketat (detail di [`AGENTS.md`](AGENTS.md) §5):
 - **Linux:** `build-essential`, `pkg-config`, `libvulkan-dev`, `libwayland-dev`,
   `libxkbcommon-dev` (dua terakhir dibutuhkan untuk contoh `winit`).
 - **Video (opsional, M2):** ffmpeg development libraries (`libavcodec`,
-  `libavformat`, `libavutil`, `libswscale`).
+  `libavformat`, `libavutil`, `libswscale`). Build GNU yang memakai fitur ini
+  butuh DLL MSYS2 di samping `lwed.exe`; lihat `scripts/bundle-dlls.ps1`.
   - Debian/Ubuntu: `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`
   - Windows: build ffmpeg atau gunakan vcpkg/MSYS2. Tanpa ini, decode video
     tidak tersedia; sisa aplikasi tetap berjalan.
@@ -226,6 +227,33 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
+
+### Windows (toolchain GNU): jalankan `lwed.exe` tanpa MSYS2 di `PATH`
+
+Build dengan `--features video-ffmpeg` meng-import FFmpeg dan ±110 DLL MSYS2
+(`swscale-10.dll`, `avcodec-63.dll`, `libwinpthread-1.dll`, …). Kalau folder
+`C:\msys64\mingw64\bin` tidak ada di `PATH`, Windows menampilkan dialog
+`System Error` "code execution cannot proceed" dan nama DLL-nya berbeda-beda.
+FFmpeg tidak bisa di-link statis di sini (konflik simbol di MSYS2), jadi
+binernya dibundel dengan DLL-nya:
+
+```powershell
+# PowerShell
+$env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-dlls.ps1 -Features video-ffmpeg
+".\dist\lwed.exe"
+```
+
+```bash
+# Git Bash
+export PATH="/c/msys64/mingw64/bin:$PATH"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-dlls.ps1 -Features video-ffmpeg
+./dist/lwed.exe
+```
+
+`dist/` berisi `lwed.exe`, `lwe.exe`, dan DLL yang dibutuhkan (±179 MB); folder
+ini tidak di-commit. Tanpa `--features video-ffmpeg`, `lwed.exe` tidak butuh DLL
+tambahan, tetapi hanya punya decoder subprocess.
 
 Logging:
 

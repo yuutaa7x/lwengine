@@ -15,6 +15,37 @@ pub use lwe_core::native::NativeWindow;
 #[cfg(all(windows, feature = "backend-win32"))]
 pub mod win32;
 
+/// Resident working set of this process, in bytes.
+///
+/// Diagnostic only: the daemon uses it to report memory at each step of the
+/// attach path (NFR-4). Returns `None` when the OS query fails, never panics.
+#[cfg(windows)]
+pub fn process_working_set_bytes() -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    // SAFETY: the handle is the current process (always valid, not owned) and
+    // the counter struct lives for the call with its exact size passed in.
+    let ok = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .is_ok()
+    };
+    ok.then_some(counters.WorkingSetSize as u64)
+}
+
+/// Resident set size of this process, in bytes (Linux: `/proc/self/statm`).
+#[cfg(not(windows))]
+pub fn process_working_set_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(resident_pages * 4096)
+}
+
 /// Opaque handle to a render surface owned by a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceHandle(pub u64);
@@ -73,6 +104,23 @@ pub trait DisplayBackend: Send + fmt::Debug {
         let _ = surface;
         None
     }
+
+    /// Show a still image as the desktop wallpaper of the OS.
+    ///
+    /// Returns `Ok(false)` when the backend has no wallpaper API; the daemon
+    /// then falls back to the GPU renderer. Using the OS wallpaper keeps static
+    /// wallpapers free of a GPU device and of the 2D paint path, which is not
+    /// visible on every shell (see the win32 backend). The image must be an
+    /// absolute path to a PNG file.
+    fn set_desktop_wallpaper(&mut self, image: &std::path::Path) -> Result<bool, PlatformError> {
+        let _ = image;
+        Ok(false)
+    }
+
+    /// Put back the wallpaper that was active before the first
+    /// [`Self::set_desktop_wallpaper`] call. Called when other content takes
+    /// over and on shutdown (INV-11).
+    fn restore_desktop_wallpaper(&mut self) {}
 }
 
 /// Select the best backend compiled into this build.

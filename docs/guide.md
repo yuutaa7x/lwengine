@@ -98,6 +98,19 @@ target/release/lwe-bench.exe --scenario video --duration 45s --fps 30 --file /tm
 
 Benchmark memilih **daemon live lewat PID**, bukan renderer simulasi, jadi angka cocok dengan apa yang dilihat user nyata.
 
+## Jalankan idle-benchmark (NFR-1)
+
+Wallpaper statis dipasang dulu, lalu ukur CPU daemon selama 60 detik:
+
+```bash
+lwe set image:assets\test\still.png --all
+target/release/lwe-bench.exe --scenario idle --duration 60s
+```
+
+Hasilnya CPU sebagai persentase satu core (batas NFR-1 = 2%), dengan private
+working set sebagai konteks. Skenario ini menolak monitor yang masih punya
+surface GPU, jadi hentikan video atau shader dulu (`lwe set image:... --all`).
+
 Catatan khusus video:
 
 - Daemon harus jalan dulu; bench tidak memulai daemon.

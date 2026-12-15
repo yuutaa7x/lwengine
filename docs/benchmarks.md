@@ -7,6 +7,8 @@ Target ada di [`PRD.md`](./PRD.md) §6.
 
 ```bash
 cargo run --release -p lwe-bench -- --frames 600 --size 1920x1080
+cargo run --release -p lwe-bench -- --scenario video --duration 60s --fps 60
+cargo run --release -p lwe-bench -- --scenario idle --file assets/test/still.png
 ```
 NFR yang lengkap ada di [`PRD.md`](PRD.md) §6. Bagian ini menyatakan mana yang
 terukur dan mana yang belum, dan menandai tiap NFR dengan:
@@ -512,6 +514,28 @@ Catatan:
   Jadi NFR-2 dan exit criteria frame drop M2 tercapai dengan RSS ~166 MB, dan
   NFR-4 hanya tercapai bila diukur sebagai private working set (122,3 MB).
 
+## M2 — NFR-1: CPU idle wallpaper statis 1080p (2026-12-15)
+
+Metode: `lwe-bench --scenario idle --file assets/test/still.png --duration 60s
+--interval 1s` terhadap daemon release `lwed`, satu monitor 1920x1200. Gambar
+statis diserahkan ke wallpaper OS dan device GPU dilepas, lalu sampler tidak
+mengirim IPC apa pun; CPU dihitung dari selisih CPU time proses dibagi waktu
+dinding, private working set sebagai konteks.
+
+| Run | CPU satu core | Private WS median |
+| --- | --- | --- |
+| 1 | 0,03% | 19,3 MB |
+| 2 | 0,08% | 8,5 MB |
+| 3 | 0,13% | 8,2 MB |
+| **Median** | **0,08%** | **8,5 MB** |
+
+NFR-1 (≤ 2% satu core) lolos dengan margin besar. Run 1 lebih tinggi di private
+WS karena device GPU baru dilepas setelah gambar dipasang; run 2–3 menunjukkan
+kondisi tunak. Saat idle yang tersisa hanya loop tunggu dan IPC listener, bukan
+render. Catatan: `lwe-bench` skenario `idle` menolak monitor yang masih punya
+surface GPU (`attached > 0`), supaya angka ini tidak diam-diam mengukur video
+atau shader.
+
 ## Ringkasan NFR terukur (mesin uji ini, 2026-12-15)
 
 Build release `video-ffmpeg` dengan delay-load FFmpeg, daemon `lwehw.exe`, satu
@@ -539,7 +563,7 @@ kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
 
 | NFR | Requirement | Target | Status | Catatan |
 | --- | --- | --- | --- | --- |
-| NFR-1 | CPU idle wallpaper statis 1080p | ≤ 2% dari 1 core | ⏳ belum diukur | Belum ada pengukuran CPU idle dengan wallpaper statis; `lwe-bench` belum punya skenario idle. Yang terukur baru memori idle (7,4 MB private WS, 20,1 MB shared). Wallpaper statis diserahkan ke API wallpaper OS, jadi yang perlu diukur adalah sisa biaya daemon saat menunggu. |
+| NFR-1 | CPU idle wallpaper statis 1080p | ≤ 2% dari 1 core | ✅ terukur & lolos | Median 0,08% dari satu core (0,03 / 0,08 / 0,13% pada 3×60 s, `lwe-bench --scenario idle`), private WS 8,5 MB. Metode dan angka per run di bagian "NFR-1: CPU idle" di atas. |
 | NFR-2 | CPU video 1080p60 dengan HW decode | ≤ 8% dari 1 core | ✅ terukur & lolos | 1080p60 H.264, D3D12VA shared-texture: 7,1% satu core selama 60 detik, 0 drop (`lwe-bench --scenario video --fps 60`). |
 | NFR-3 | GPU time per frame 1080p | ≤ 4 ms (video), ≤ 2 ms (shader sederhana) | ❌ belum ada angka GPU time | `lwe-bench` baru mengukur frame drop dan CPU, bukan waktu GPU. Butuh timestamp GPU (DX12 timestamp query atau fence) yang belum ada di alat ukur. |
 | NFR-4 | Private working set daemon 1 monitor | ≤ 150 MB | ✅ terukur & lolos | Video 1080p30 114,6 MB median / 115,3 MB puncak; 1080p60 113,0 / 113,4 MB; shader 97,2 MB; idle 7,4 MB. Definisi berubah dari RSS ke private working set (PRD §6). |
@@ -556,9 +580,9 @@ kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
 
 ### Ringkasan singkat
 
-- Terukur dan lolos: **NFR-2, NFR-4, NFR-4b**.
+- Terukur dan lolos: **NFR-1, NFR-2, NFR-4, NFR-4b**.
 - Ada tes atau desain, bukan benchmark: NFR-8, NFR-9, NFR-10, NFR-11, NFR-12.
-- Belum diukur: NFR-1 (CPU idle), NFR-5 (start sampai frame pertama), NFR-13 (target silang).
+- Belum diukur: NFR-5 (start sampai frame pertama), NFR-13 (target silang).
 - Belum ada data atau artefak: NFR-3 (GPU time per frame), NFR-6 (installer), NFR-7 (crash-free).
 
 ## Aturan pengukuran

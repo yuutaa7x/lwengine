@@ -112,6 +112,16 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   smoke run on a default build (subprocess decode) saw 0 drops of 1358 frames,
   10.9% of one core, 148.8 MB peak RSS.
 
+- `lwe-bench --scenario idle` (NFR-1): samples a running `lwed` that shows a
+  still image and reports CPU time as a share of one core, with the private
+  working set as context. `--file <image>` assigns the image first; the sampler
+  then sends no IPC at all and refuses to measure a monitor that still has a GPU
+  surface attached, so an idle number cannot silently be a video number.
+  `assets/test/still.png` (1920x1080, 3 KB, synthetic) is the fixture.
+  Measured on the reference machine (release `lwed`, one 1920x1200 monitor):
+  0,03 / 0,08 / 0,13% of one core over three 60 s runs, median 0,08%, inside the
+  2% limit; private working set 8,5 MB median.
+
 - FFmpeg DLLs now load on first use in the `windows-gnu` build (NFR-4).
   `crates/lwe-media/build.rs` rewrites the FFmpeg import libraries into
   delay-import libraries with `dlltool --output-delaylib`, so a still-image or

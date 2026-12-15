@@ -1,15 +1,17 @@
 //! `lwe-bench` — performance harness.
 //!
-//! Two scenarios:
+//! Three scenarios:
 //!
 //! - `gradient` (default): offscreen gradient. Measures CPU-side frame encoding
 //!   and submission cost, not GPU execution time.
 //! - `video`: samples a **running** `lwed` over IPC and reports the numbers the
 //!   M2 exit criteria ask for: frame drops (NFR-3), CPU time (NFR-2) and private
 //!   working set (NFR-4) of the daemon process.
+//! - `idle`: samples a **running** `lwed` that shows a still image and reports
+//!   CPU time as a share of one core (NFR-1). `--file` assigns an image first.
 //!
-//! `video` measures the product as shipped, so a daemon must already render the
-//! video. `--file` assigns one first. The daemon is left running.
+//! `video` and `idle` measure the product as shipped, so a daemon must already
+//! render that content. `--file` assigns it first. The daemon is left running.
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -25,14 +27,17 @@ use lwe_render::{Gpu, Gradient, Offscreen};
 const MAX_PRIVATE_WORKING_SET_MB: f64 = 150.0;
 /// NFR-3: dropped frames as a share of presented frames.
 const MAX_DROP_PERCENT: f64 = 0.5;
-/// NFR-2: CPU time as a share of one core.
+/// NFR-2: CPU time as a share of one core while a video plays.
 const MAX_CPU_PERCENT: f64 = 8.0;
+/// NFR-1: CPU time as a share of one core while a still image is on screen.
+const MAX_IDLE_CPU_PERCENT: f64 = 2.0;
 
 #[derive(Debug, Parser)]
 #[command(name = "lwe-bench", version, about = "LWEngine benchmarks")]
 struct Args {
-    /// Scenario: `gradient` (offscreen submit cost) or `video` (running `lwed`).
-    #[arg(long, default_value = "gradient", value_parser = ["gradient", "video"])]
+    /// Scenario: `gradient` (offscreen submit cost), `video` or `idle`
+    /// (running `lwed`).
+    #[arg(long, default_value = "gradient", value_parser = ["gradient", "video", "idle"])]
     scenario: String,
 
     /// Number of measured frames (`gradient`).
@@ -55,17 +60,18 @@ struct Args {
     #[arg(long, default_value_t = 30.0)]
     fps: f64,
 
-    /// Assign this video to every monitor before sampling (`video`).
+    /// Assign this file to every monitor before sampling: a video for `video`,
+    /// an image for `idle`.
     #[arg(long, value_name = "FILE")]
     file: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    if args.scenario == "video" {
-        run_video(&args)
-    } else {
-        run_gradient(&args)
+    match args.scenario.as_str() {
+        "video" => run_video(&args),
+        "idle" => run_idle(&args),
+        _ => run_gradient(&args),
     }
 }
 
@@ -325,6 +331,140 @@ async fn sample_daemon(
     Ok(passed)
 }
 
+// ---------------------------------------------------------------------------
+// idle: NFR-1 — CPU of a daemon showing a still image
+// ---------------------------------------------------------------------------
+
+fn run_idle(args: &Args) -> anyhow::Result<()> {
+    let duration = parse_duration(&args.duration)?;
+    let interval = parse_duration(&args.interval)?;
+    if interval.is_zero() || duration.is_zero() {
+        bail!("--duration and --interval must be greater than zero");
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building the tokio runtime")?;
+    let passed = runtime.block_on(sample_idle(args, duration, interval))?;
+    if !passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Sample a daemon that has a still image on screen (NFR-1).
+///
+/// A still image is handed to the OS desktop wallpaper and the daemon releases
+/// its GPU device (ADR-0007), so only the idle loop is left to measure. After
+/// the setup calls the sampler sends no IPC traffic on purpose: polling `status`
+/// every interval would add work the idle daemon does not otherwise do.
+async fn sample_idle(args: &Args, duration: Duration, interval: Duration) -> anyhow::Result<bool> {
+    let Payload::Pong { pid, version, .. } = send(1, Command::Ping).await? else {
+        bail!("lwed answered `ping` with an unexpected payload");
+    };
+    println!("lwe-bench: lwed {version} (pid {pid}), idle sample");
+
+    if let Some(file) = &args.file {
+        let path =
+            std::path::absolute(file).with_context(|| format!("resolving `{}`", file.display()))?;
+        let spec = WallpaperSpec::from_str(&format!("image:{}", path.display()))
+            .context("building an image wallpaper spec")?;
+        send(
+            2,
+            Command::SetWallpaper {
+                monitor: None,
+                all: true,
+                spec,
+                fit: None,
+            },
+        )
+        .await?;
+        println!("assigned:  {} (image)", path.display());
+        // Let the daemon write the cache PNG, hand it to the desktop, and drop
+        // its GPU device before the baseline is taken.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+
+    let Payload::Status {
+        assignments,
+        attached,
+        ..
+    } = send(3, Command::Status).await?
+    else {
+        bail!("lwed answered `status` with an unexpected payload");
+    };
+    if assignments == 0 {
+        bail!("no wallpaper is assigned; pass --file <image> or run `lwe set image:<file> --all`");
+    }
+    if attached > 0 {
+        bail!(
+            "{attached} monitor(s) still have a GPU surface attached; idle needs a still image \
+             (`lwe set image:<file> --all`)"
+        );
+    }
+
+    let started = Instant::now();
+    let Some(baseline) = lwe_platform::process_stats(pid) else {
+        bail!("cannot read process stats for pid {pid}");
+    };
+
+    let mut last = baseline;
+    let mut samples = 0u32;
+    let mut next_print = Duration::ZERO;
+    let mut private_mb: Vec<f64> = Vec::new();
+
+    while started.elapsed() < duration {
+        tokio::time::sleep(interval).await;
+        if let Some(stats) = lwe_platform::process_stats(pid) {
+            last = stats;
+        }
+        private_mb.push(last.private_working_set_bytes as f64 / (1024.0 * 1024.0));
+        samples += 1;
+
+        if started.elapsed() >= next_print {
+            println!(
+                "t={:>5.1}s private={} cpu={}",
+                started.elapsed().as_secs_f64(),
+                format_mb(Some(last.private_working_set_bytes)),
+                format_cpu_share(
+                    Some(baseline.cpu_time),
+                    Some(last.cpu_time),
+                    started.elapsed()
+                ),
+            );
+            next_print = started.elapsed() + Duration::from_secs(10);
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let Some(cpu_percent) = cpu_share(Some(baseline.cpu_time), Some(last.cpu_time), elapsed) else {
+        bail!("no CPU time samples were taken");
+    };
+    private_mb.sort_by(f64::total_cmp);
+    let median_private = private_mb.get(private_mb.len() / 2).copied();
+
+    println!();
+    println!(
+        "sampled:   {:.1}s in {samples} samples",
+        elapsed.as_secs_f64()
+    );
+    println!("cpu:       {cpu_percent:.2}% (NFR-1 max {MAX_IDLE_CPU_PERCENT}% of one core)");
+    println!(
+        "private:   median {} (NFR-4 max {MAX_PRIVATE_WORKING_SET_MB} MB, informational)",
+        format_mb(median_private.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
+    );
+
+    let passed = within_nfr1(cpu_percent);
+    println!("verdict:   {}", if passed { "PASS" } else { "FAIL (cpu)" });
+    Ok(passed)
+}
+
+/// NFR-1 gate: CPU time in the sample window as a share of one core.
+fn within_nfr1(cpu_percent: f64) -> bool {
+    cpu_percent <= MAX_IDLE_CPU_PERCENT
+}
+
 fn format_mb(bytes: Option<u64>) -> String {
     match bytes {
         Some(bytes) => format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)),
@@ -404,4 +544,16 @@ fn parse_duration(value: &str) -> anyhow::Result<Duration> {
         bail!("duration `{value}` must not be negative");
     }
     Ok(Duration::from_secs_f64(amount * unit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nfr1_gate_accepts_two_percent_of_one_core() {
+        assert!(within_nfr1(0.0));
+        assert!(within_nfr1(MAX_IDLE_CPU_PERCENT));
+        assert!(!within_nfr1(MAX_IDLE_CPU_PERCENT + 0.01));
+    }
 }

@@ -17,8 +17,10 @@ pub mod win32;
 
 /// Resident working set of this process, in bytes.
 ///
-/// Diagnostic only: the daemon uses it to report memory at each step of the
-/// attach path (NFR-4). Returns `None` when the OS query fails, never panics.
+/// Diagnostic only: the daemon probe reports memory at each step of the attach
+/// path with it. NFR-4 uses the private working set instead; see
+/// [`ProcessStats::private_working_set_bytes`]. Returns `None` when the OS query
+/// fails, never panics.
 #[cfg(windows)]
 pub fn process_working_set_bytes() -> Option<u64> {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -46,14 +48,17 @@ pub fn process_working_set_bytes() -> Option<u64> {
     Some(resident_pages * 4096)
 }
 
-/// CPU time and resident memory of a process.
+/// CPU time and memory of a process.
 ///
 /// Diagnostic only: `lwe-bench` samples the running daemon with it (NFR-2,
 /// NFR-4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessStats {
-    /// Resident working set in bytes.
+    /// Resident working set in bytes (shared plus private pages).
     pub working_set_bytes: u64,
+    /// Private working set in bytes: resident pages only this process uses.
+    /// This is the memory Task Manager shows and the value NFR-4 limits.
+    pub private_working_set_bytes: u64,
     /// Total CPU time (user plus kernel) since the process started.
     pub cpu_time: std::time::Duration,
 }
@@ -65,7 +70,9 @@ pub struct ProcessStats {
 #[cfg(windows)]
 pub fn process_stats(pid: u32) -> Option<ProcessStats> {
     use windows::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+    };
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     };
@@ -83,15 +90,21 @@ pub fn process_stats(pid: u32) -> Option<ProcessStats> {
     // owned locals that outlive their calls, with the struct size passed in.
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
         let mut created = FILETIME::default();
         let mut exited = FILETIME::default();
         let mut kernel = FILETIME::default();
         let mut user = FILETIME::default();
+        // `GetProcessMemoryInfo` takes the base struct pointer; the `cb` field
+        // says the buffer is the larger EX2 struct, so the API fills both the
+        // working set and the private working set.
         let memory_ok = GetProcessMemoryInfo(
             handle,
-            &mut counters,
-            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
         )
         .is_ok();
         let cpu_ok =
@@ -107,6 +120,7 @@ pub fn process_stats(pid: u32) -> Option<ProcessStats> {
         };
         Some(ProcessStats {
             working_set_bytes: counters.WorkingSetSize as u64,
+            private_working_set_bytes: counters.PrivateWorkingSetSize as u64,
             cpu_time,
         })
     }
@@ -130,8 +144,32 @@ pub fn process_stats(pid: u32) -> Option<ProcessStats> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
 
+    let working_set_bytes = resident_pages * 4096;
+    // `smaps_rollup` splits resident pages into private and shared. Private
+    // clean plus private dirty is the closest Linux analogue of the Windows
+    // private working set. Fall back to the resident size when unavailable.
+    let private_working_set_bytes = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+        .ok()
+        .and_then(|rollup| {
+            let mut private_kb = 0u64;
+            let mut found = false;
+            for line in rollup.lines() {
+                let mut parts = line.split_whitespace();
+                let Some(key) = parts.next() else { continue };
+                if key == "Private_Clean:" || key == "Private_Dirty:" {
+                    if let Some(kb) = parts.next().and_then(|v| v.parse::<u64>().ok()) {
+                        private_kb += kb;
+                        found = true;
+                    }
+                }
+            }
+            found.then_some(private_kb * 1024)
+        })
+        .unwrap_or(working_set_bytes);
+
     Some(ProcessStats {
-        working_set_bytes: resident_pages * 4096,
+        working_set_bytes,
+        private_working_set_bytes,
         cpu_time: std::time::Duration::from_millis((utime + stime) * 1000 / TICKS_PER_SECOND),
     })
 }

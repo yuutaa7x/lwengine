@@ -15,7 +15,7 @@ Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 >
 > Di Windows, `lwed` menempelkan window ke `WorkerW` di belakang ikon desktop,
 > merender gambar atau shader WGSL, dan pulih sendiri setelah `explorer.exe`
-> restart. Backend Linux (M4–M5) belum ada; di sana daemon masih `headless`.
+> restart. Backend Linux (M5–M6) belum ada; di sana daemon masih `headless`. M4 sekarang Hardening & v1.0 (tidak butuh Linux).
 >
 > Yang bisa dicoba sekarang: `lwe set image:<file> --all`,
 > `lwe set shader:plasma`, `lwe pause` / `lwe resume`, `lwe status --json`,
@@ -377,11 +377,11 @@ Ringkasan; detail exit criteria per milestone di [`docs/ROADMAP.md`](docs/ROADMA
 | --- | --- | --- |
 | **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | ✅ Selesai |
 | **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | ✅ Selesai (multi-monitor & AVIF belum diuji) |
-| **M2** | Media pipeline: video, HW decode, frame pacing, auto-downscale, library watcher | 🚧 Berjalan |
+| **M2** | Media pipeline: video, HW decode, frame pacing, auto-downscale, library watcher | 🚧 Berjalan (NFR-4 pakai private working set) |
 | **M3** | Windows beta: power rules, autostart, installer, tray | Belum mulai |
-| **M4** | Linux X11: desktop window, EWMH, `.deb` + AppImage | Belum mulai |
-| **M5** | Linux Wayland: layer-shell, prototipe GNOME/KDE | Belum mulai |
-| **M6** | Hardening, benchmark, dokumentasi, rilis **v1.0** | Belum mulai |
+| **M4** | Hardening, benchmark, dokumentasi, rilis **v1.0** | Belum mulai |
+| **M5** | Linux X11: desktop window, EWMH, `.deb` + AppImage | Belum mulai (butuh Linux) |
+| **M6** | Linux Wayland: layer-shell, prototipe GNOME/KDE | Belum mulai (butuh Linux) |
 
 Urutan milestone ditentukan exit criteria, bukan target tanggal.
 
@@ -389,7 +389,7 @@ Urutan milestone ditentukan exit criteria, bukan target tanggal.
 
 ## Struktur repository
 
-Backend `win32` sudah ada (M1); `x11` dan `wayland` menyusul di M4/M5.
+Backend `win32` sudah ada (M1); `x11` menyusul di M5 dan `wayland` di M6. M4 adalah Hardening & v1.0 karena tidak ada mesin Linux untuk memverifikasi X11/Wayland.
 
 ```
 lwengine/
@@ -467,7 +467,7 @@ Tidak. Autostart per-user (Run key/Task Scheduler di Windows, `systemd --user` d
 Itu justru fokus utama. Default: pause saat fullscreen, session lock, layar mati, dan battery di bawah 20%. Wallpaper statis idle ditargetkan ≤ 2% CPU. Dampak baterai akan diukur dan dipublikasikan, bukan diklaim.
 
 **Kenapa Windows dulu, bukan Linux?**
-API shell Windows (WorkerW) stabil dan terdokumentasi, dan basis penggunanya paling besar. Linux menyusul di M4–M5 dengan backend yang dirancang sejak awal, bukan ditambal belakangan.
+API shell Windows (WorkerW) stabil dan terdokumentasi, dan basis penggunanya paling besar. Linux menyusul di M5–M6. Penomoran milestone di-`docs/` diubah: M4 sekarang Hardening & v1.0, M5 X11, M6 Wayland — karena Linux tidak ada untuk testing, tidak ada yang bisa memverifikasi M5/M6 sekarang.
 
 **Bagaimana dengan GNOME/KDE Wayland?**
 Butuh plugin di sisi shell karena Wayland tidak punya API wallpaper global. Ini P1 dan akan hadir sebagai ekstensi/plugin, bukan trik XWayland.

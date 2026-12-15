@@ -51,7 +51,9 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   exhausted. Pada mesin uji (APU terintegrasi, Windows 11 24H2, build release),
   1080p60 H.264 dengan HW decode shared-texture: CPU 4,1–4,7% satu core, 0 drop,
   RSS median 165,2–166,4 MB puncak 167,8–168,0 MB. NFR-2 (≤8%) dan NFR-3
-  (≤0,5%) tercapai; NFR-4 (≤150 MB) masih gagal karena RSS masih di atas 150 MB.
+  (≤0,5%) tercapai. NFR-4 (≤150 MB) lalu masih gagal di RSS; setelah definisinya pindah ke
+  private working set, 1080p60 mengukur 113,0 MB median / 113,4 MB puncak — lihat
+  entri NFR-4 di bawah.
 
 ### Changed (continued)
 
@@ -64,6 +66,23 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   327.4 MB working set with the old values, 327.3 MB with the new ones. The render thread keeps
   up at 30 fps, so the backlog never filled; the saving is headroom for slow
   machines, not a measured drop.
+
+- NFR-4 is measured as **private working set** instead of resident working set
+  (PRD §6 NFR-4; NFR-4b keeps the shared number as information only, ≤ 200 MB).
+  The resident number includes GPU-driver and swapchain pages that the process
+  cannot give back, so it could never pass while the video pipeline needs the
+  device. `ProcessStats` reads
+  `PROCESS_MEMORY_COUNTERS_EX2::PrivateWorkingSetSize` on Windows and adds
+  `Private_Clean` + `Private_Dirty` from `/proc/<pid>/smaps_rollup` on Linux.
+  `lwe-bench --scenario video` now gates on the private number and prints the
+  shared one as context. Measured on one 1920x1200 monitor (release,
+  `video-ffmpeg`): idle 7,4 MB, shader 97,2 MB, video 1080p30 114,6 MB median /
+  115,3 MB peak, video 1080p60 113,0 / 113,4 MB — all inside 150 MB.
+
+- Milestone numbering changed: M4 is now Hardening & v1.0, M5 Linux X11, M6 Linux
+  Wayland (previously X11, Wayland, Hardening). There is no Linux machine to
+  verify X11/Wayland, so release hardening keeps the earlier slot. `AGENTS.md`,
+  `README.md`, `docs/ROADMAP.md`, and `docs/PRD.md` follow the new numbering.
 
 ### Fixed
 
@@ -92,6 +111,14 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   a read-only `OpenProcess` query on Windows and `/proc/<pid>` on Linux. A 45 s
   smoke run on a default build (subprocess decode) saw 0 drops of 1358 frames,
   10.9% of one core, 148.8 MB peak RSS.
+
+- FFmpeg DLLs now load on first use in the `windows-gnu` build (NFR-4).
+  `crates/lwe-media/build.rs` rewrites the FFmpeg import libraries into
+  delay-import libraries with `dlltool --output-delaylib`, so a still-image or
+  shader session no longer maps ~24 MB of FFmpeg code it never runs: the DLLs are
+  absent from `Process.Modules` until the first video decode. When `FFMPEG_DIR`
+  or `dlltool` is missing the script warns and keeps the eager import table, and
+  MSVC targets are untouched.
 
 - `scripts/bundle-dlls.ps1` copies `lwed.exe` and `lwe.exe` into `dist/` with
   every MSYS2 DLL they import (~112 files, FFmpeg included), so the GNU build

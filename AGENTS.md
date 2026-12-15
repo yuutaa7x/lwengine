@@ -20,7 +20,8 @@ ADR-0005 (video).
 
 Known gaps (do not report these as new bugs):
 
-- Linux is still `headless`; x11/wayland backends are M4/M5.
+- Linux is still `headless`; the x11 and wayland backends are M5/M6. M4 is
+  Hardening & v1.0 and needs no Linux machine.
 - Video decodes through an external `ffmpeg`/`ffprobe` process by default
   (ADR-0005): frames still come back through a pipe (no zero-copy path), there
   is no library watcher, and `lwe library` is still missing. An optional
@@ -109,7 +110,7 @@ lwe-daemon ──► lwe-core ──► (traits only)
 - `lwe-core` depends on **no** platform, GPU, or codec crate. It defines traits and data.
 - `lwe-platform` may depend on `lwe-core` (for traits/types), never on `lwe-render` or `lwe-media`.
 - `lwe-render` takes raw surface handles; it must not import `windows`/`x11rb`/`wayland-client` types.
-- Feature flags: `backend-headless` (default) and `backend-win32` exist today. `backend-x11`, `backend-wayland`, and `video-ffmpeg` are added together with their implementations (M4/M5/M2) — do not declare empty flags. Default features must build on Windows **and** Linux.
+- Feature flags: `backend-headless` (default) and `backend-win32` exist today. `backend-x11`, `backend-wayland`, and `video-ffmpeg` are added together with their implementations (M5/M6/M2) — do not declare empty flags. Default features must build on Windows **and** Linux.
 
 ---
 

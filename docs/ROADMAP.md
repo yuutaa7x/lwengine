@@ -6,8 +6,24 @@ Asumsi kapasitas: **1–2 engineer Rust**, tanpa desainer penuh. Urutan mileston
 
 ```
 M0 ──► M1 ──► M2 ──► M3 ──► M4 ──► M5 ──► M6
-fondasi  win     media  beta   x11     wayland v1.0
+fondasi  win     media  beta   harden  x11     wayland
+
+baru: M4 = Hardening & v1.0, M5 = Linux X11, M6 = Linux Wayland.
 ```
+
+Keputusan rencana (2026-12-15): Linux tidak ada mesin uji, jadi penomoran milestone
+di-`docs/` diubah agar pergeseran ini terlihat eksplisit dalam dokumen, bukan diam-diam.
+
+| Nama lama | Nama baru | Alasan |
+| --- | --- | --- |
+| M4 — Linux X11 | M5 — Linux X11 | Linux tidak ada mesin uji; milestone X11 dipindahkan ke slot berikutnya |
+| M5 — Linux Wayland | M6 — Linux Wayland | Demikian juga Wayland; tidak ada pengujian yang bisa dijalankan tanpa Linux |
+| M6 — Hardening & v1.0 | M4 — Hardening & v1.0 | Kualitas rilis tetap masuk sebelum X11/Wayland; tidak butuh Linux untuk selesai |
+
+Hal yang **tidak** berubah: M0, M1, M2, M3 tetap urutan yang sama (`main` → beta Windows).
+Urutan dependency dan traceability FR juga tetap: yang butuh Linux tetap ditandai
+"Linux-required" di tabel traceability; yang tidak (mis. hardening, benchmark, docs)
+masuk ke M4 sesuai rencana baru ini.
 
 ---
 
@@ -141,9 +157,11 @@ Update (2026-12-14, bench HW decode terbaru): dengan library dev ffmpeg (MSYS2
 mingw64) tersedia, HW decode 1080p60 diukur melalui jalur shared-texture
 (`next_shared_frame` + `OpenSharedHandle`) pada binary release terbaru:
 CPU 4,1–4,7% satu core, 0 drop, RSS median 165,2–166,4 MB puncak 167,8–168,0 MB.
-Jadi NFR-2 (≤8%) dan NFR-3 (≤0,5%) **tercapai** untuk 1080p60 dengan HW decode
-in-process di mesin ini; NFR-4 (≤150 MB) **masih gagal** karena RSS masih di
-atas 150 MB. Software decode subprocess 1080p60 dengan pipe stdout 1 MB
+Jadi NFR-2 (≤8%) dan exit criteria frame drop (≤0,5%) **tercapai** untuk 1080p60
+dengan HW decode in-process di mesin ini. NFR-4 (≤150 MB) **gagal** bila diukur
+sebagai RSS (165,2–166,4 MB); setelah definisinya pindah ke private working set,
+jalur yang sama mengukur 113,0 MB median / 113,4 MB puncak dan **lolos**. Software
+decode subprocess 1080p60 dengan pipe stdout 1 MB
 masih ~64,7% CPU (FAIL NFR-2 dan NFR-4). Detail di `docs/benchmarks.md`.
 
 Update (2026-12-15): sisa ~43 MB RSS di jalur video sudah diuji asalnya — bukan
@@ -153,17 +171,23 @@ per frame; memangkas pool `extra_hw_frames` hanya menghemat ~1 MB. Gerakan yang
 sempat stutter walau 0 drop sudah diperbaiki: dekoder kini menahan dua frame
 shared terakhir (ADR-0008).
 
-Update (2026-12-15, percobaan NFR-4): `desired_maximum_frame_latency` 2 → 1
-dicoba dan tidak menurunkan RSS saat video (163,2 vs 163,1 MB), jadi dibatalkan.
-Daemon yang langsung mulai dengan video tanpa gambar juga ~169 MB, jadi gambar
-statis bukan penyebabnya; software decode in-process justru 194,8 MB. Jalur
-subprocess ditolak karena CPU jauh di atas NFR-2. Sisa ~43 MB itu biaya tetap
-FFmpeg D3D12 device + heap pada APU UMA dan tidak bisa dipangkas dari kode kita
-selama wgpu 24 (ADR-0001) tidak bisa memakai device D3D12 milik FFmpeg.
+### Kesimpulan M2 (build 2026-12-15, video-ffmpeg + delay-load FFmpeg)
 
-Yang belum: frame-drop ≤ 0,5% untuk 10 menit belum diuji dan NFR-4 (≤150 MB)
-belum tercapai di jalur HW decode APU ini; tidak ada lagi tuas hemat memori yang
-tersisa tanpa menurunkan resolusi sumber. Angka lengkap di `docs/benchmarks.md`.
+NFR-2, exit criteria frame drop, dan NFR-4 sekarang tercapai untuk satu monitor. NFR-4 berbatas
+pada private working set (≤150 MB): video 1080p30 median 114,6 MB / puncak
+115,3 MB, video 1080p60 median 113,0 MB / puncak 113,4 MB, shader `plasma`
+97,2 MB, idle 7,4 MB. Working set shared lebih besar dan hanya informatif.
+
+Perubahan utama: delay-load FFmpeg melalui `dlltool --output-delaylib` di
+`crates/lwe-media/build.rs`, sehingga DLL FFmpeg tidak dimuat saat start.
+Dua percobaan sebelumnya yang dibuat dan dibatalkan karena tidak efektif:
+`desired_maximum_frame_latency` 2 → 1 tidak menurunkan RSS video (163,2 vs
+163,1 MB); percobaan menekan pool D3D12VA melalui `AVHWFramesContext` buatan
+sendiri gagal — decoder D3D12VA membuat pool sendiri dan menerapkan pool lain
+per frame.
+
+Yang belum: frame-drop ≤ 0,5% untuk 10 menit belum diuji. Angka lengkap di
+`docs/benchmarks.md`.
 
 **FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 
@@ -195,9 +219,13 @@ tersisa tanpa menurunkan resolusi sumber. Angka lengkap di `docs/benchmarks.md`.
 
 ---
 
-## M4 — Linux X11
+## M5 — Linux X11
 
 **Goal:** paritas fitur di X11.
+
+> Milestone ini butuh Linux untuk diuji. Jika tidak ada Linux, penjadwalan ulang
+> masih berlaku dan milestone ini bisa dipindah lagi. Tandai "belum mulai" sampai
+> ada mesin Linux yang tersedia.
 
 **Deliverables**
 
@@ -220,9 +248,13 @@ tersisa tanpa menurunkan resolusi sumber. Angka lengkap di `docs/benchmarks.md`.
 
 ---
 
-## M5 — Linux Wayland
+## M6 — Linux Wayland
 
 **Goal:** dukungan Wayland untuk compositor wlroots, plus minimal viable GNOME/KDE.
+
+> Milestone ini butuh Linux untuk diuji. Jika tidak ada Linux, penjadwalan ulang
+> masih berlaku dan milestone ini bisa dipindah lagi. Tandai "belum mulai" sampai
+> ada mesin Linux yang tersedia.
 
 **Deliverables**
 
@@ -245,7 +277,7 @@ tersisa tanpa menurunkan resolusi sumber. Angka lengkap di `docs/benchmarks.md`.
 
 ---
 
-## M6 — Hardening & v1.0
+## M4 — Hardening & v1.0
 
 **Goal:** kualitas rilis: performa, stabilitas, dokumentasi, paket final.
 

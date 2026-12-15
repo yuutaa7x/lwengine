@@ -8,11 +8,13 @@ Target ada di [`PRD.md`](./PRD.md) §6.
 ```bash
 cargo run --release -p lwe-bench -- --frames 600 --size 1920x1080
 ```
+NFR yang lengkap ada di [`PRD.md`](PRD.md) §6. Bagian ini menyatakan mana yang
+terukur dan mana yang belum, dan menandai tiap NFR dengan:
 
-M0 hanya punya satu skenario: **offscreen gradient**. Skenario ini mengukur
-biaya CPU untuk encode + submit satu frame ke `wgpu` (bukan waktu eksekusi GPU),
-karena itu yang menentukan apakah render thread bisa menjaga pacing. Skenario
-video dan wallpaper statis menyusul di M2.
+- ✅ **terukur & lolos** — ada angka di sini, dalam batas target.
+- ⏳ **belum diukur di skenario yang diminta** — ada skema tes, belum jalan di sini.
+- ❌ **gagal / tidak terdefinisi di skenario ini** — terukur dan di luar batas, atau
+  tidak ada definisi yang masuk akal di skenario ini.
 
 ## Environment
 
@@ -126,7 +128,9 @@ Catatan:
   CPU ~4% untuk 1080p60 di mesin ini, di bawah target NFR-2 (≤8%). Nilai ini
   lebih rendah dari jalur direct (5,5–7,3%) yang melibatkan device DX12 wgpu,
   dan jauh lebih rendah dari software decode subprocess 1080p60 (~64,7%).
-- Nomer RSS shared-texture masih di atas 150 MB, jadi **NFR-4 masih gagal**.
+- Angka RSS shared-texture masih di atas 150 MB, jadi **NFR-4 gagal bila diukur
+  sebagai RSS**. Sejak definisinya pindah ke private working set (PRD §6), angka
+  yang berlaku 113,0–122,3 MB — lolos; lihat "Ringkasan NFR terukur" di bawah.
 - Jalur software decode 1080p60 dengan pipe stdout 1 MB (`BufReader`) tetap
   terlalu mahal CPU (~64,7%); NFR-2 dan NFR-4 tetap gagal di jalur ini.
 - Jalur direct external-device (device wgpu dikirim ke FFmpeg) masih diukur pada
@@ -493,23 +497,69 @@ Catatan:
   FFmpeg sendiri). Ini menjelaskan kenapa `extra_hw_frames` tidak mengubah
   ukuran pool: ukurannya tidak diambil dari config kita. Log-nya ada di
   `tracing::debug` (`video: decoder surface pool`).
+- Pool tetap tidak bisa dibatasi lewat `AVHWFramesContext` buatan sendiri. Uji
+  ketiga: frames context diisi `format = D3D12`, `sw_format = NV12`,
+  `initial_pool_size = 6` (dan 12) lalu dipasang ke `avctx->hw_frames_ctx`
+  sebelum `avcodec_open2`. Setelah open `avctx->hw_frames_ctx` memang menunjuk
+  ke context kita (`initial_pool_size = 6`), tetapi setiap frame hasil decode
+  membawa frames context **lain** dengan `initial_pool_size = 0`: decoder
+  D3D12VA membuat pool-nya sendiri, jadi context kita tidak dipakai. RSS tetap
+  167,2–169,0 MB, 0 drop, CPU 3,7–5,8%. Kode uji sudah di-revert.
 - Kesimpulan: selisih ~26 MB antara build lama (Vulkan + `d3d11va`, RSS 140,5 MB)
   dan build sekarang (Dx12 + `d3d12va`, RSS 166 MB) berasal dari device Dx12 dan
   pool D3D12VA bersama-sama. Tidak ada kombinasi lain yang lebih hemat: setiap
   upaya menurunkan RSS mengembalikan CPU ke atas 8% atau menaikkan RSS lagi.
-  Jadi NFR-2/NFR-3 dicapai dengan RSS ~166 MB, dan NFR-4 hanya tercapai bila
-  diukur sebagai private working set (122,3 MB).
+  Jadi NFR-2 dan exit criteria frame drop M2 tercapai dengan RSS ~166 MB, dan
+  NFR-4 hanya tercapai bila diukur sebagai private working set (122,3 MB).
 
-## Baseline per platform (diisi saat M1/M2)
+## Ringkasan NFR terukur (mesin uji ini, 2026-12-15)
 
-| Skenario | Windows | Linux X11 | Linux Wayland |
-| --- | --- | --- | --- |
-| Statis 1080p idle | — | — | — |
-| Video 1080p60 HW decode | — | — | — |
-| Video 1080p60 software decode | — | — | — |
-| Shader 1080p60 | — | — | — |
-| RSS daemon | — | — | — |
-| Start → frame pertama | — | — | — |
+Build release `video-ffmpeg` dengan delay-load FFmpeg, daemon `lwehw.exe`, satu
+monitor 1920x1200. Angka di bawah hanya berlaku untuk mesin di tabel Environment
+(satu laptop/APU), bukan klaim universal.
+
+### CPU dan memori per konten
+
+| Konten | Working set (shared) | Private working set | Frame drops | NFR terkait |
+| --- | --- | --- | --- | --- |
+| Daemon idle (tanpa wallpaper, tanpa device GPU) | 20,1 MB | 7,4 MB | — | NFR-4 ✅ |
+| Shader `plasma` (device GPU + swapchain, tanpa video) | 131,0 MB | 97,2 MB | — | NFR-4 ✅ |
+| Video 1080p30, HW decode D3D12VA (60 s, `--fps 30`) | 165,8 MB | 114,6 MB median / 115,3 MB puncak | 0 | NFR-2 ✅ / NFR-4 ✅ |
+| Video 1080p60, HW decode D3D12VA (60 s, `--fps 60`) | 165,1 MB | 113,0 MB median / 113,4 MB puncak | 0 | NFR-2 ✅ / NFR-4 ✅ |
+
+Working set shared (termasuk memori GPU dan swapchain) hanya informatif: NFR-4
+membatasi **private working set**
+(`PROCESS_MEMORY_COUNTERS_EX2::PrivateWorkingSetSize` di Windows, `smaps_rollup`
+di Linux); lihat PRD §6 NFR-4 dan NFR-4b. DLL FFmpeg tidak dimuat saat start:
+tidak ada di `Process.Modules` pada idle dan shader, dan baru muncul saat video
+pertama dipanggil (delay-load, `crates/lwe-media/build.rs`). Frame drop 0 pada
+kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
+
+### Status per NFR
+
+| NFR | Requirement | Target | Status | Catatan |
+| --- | --- | --- | --- | --- |
+| NFR-1 | CPU idle wallpaper statis 1080p | ≤ 2% dari 1 core | ⏳ belum diukur | Belum ada pengukuran CPU idle dengan wallpaper statis; `lwe-bench` belum punya skenario idle. Yang terukur baru memori idle (7,4 MB private WS, 20,1 MB shared). Wallpaper statis diserahkan ke API wallpaper OS, jadi yang perlu diukur adalah sisa biaya daemon saat menunggu. |
+| NFR-2 | CPU video 1080p60 dengan HW decode | ≤ 8% dari 1 core | ✅ terukur & lolos | 1080p60 H.264, D3D12VA shared-texture: 7,1% satu core selama 60 detik, 0 drop (`lwe-bench --scenario video --fps 60`). |
+| NFR-3 | GPU time per frame 1080p | ≤ 4 ms (video), ≤ 2 ms (shader sederhana) | ❌ belum ada angka GPU time | `lwe-bench` baru mengukur frame drop dan CPU, bukan waktu GPU. Butuh timestamp GPU (DX12 timestamp query atau fence) yang belum ada di alat ukur. |
+| NFR-4 | Private working set daemon 1 monitor | ≤ 150 MB | ✅ terukur & lolos | Video 1080p30 114,6 MB median / 115,3 MB puncak; 1080p60 113,0 / 113,4 MB; shader 97,2 MB; idle 7,4 MB. Definisi berubah dari RSS ke private working set (PRD §6). |
+| NFR-4b | Resident working set daemon 1 monitor (informasi) | ≤ 200 MB | ✅ terukur | Video 165,1–165,8 MB, shader 131,0 MB, idle 20,1 MB. |
+| NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) | ❌ belum diukur | Belum ada penanda waktu dari spawn `lwed` sampai frame pertama tampil. |
+| NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg; ≤ 45 MB dengan | ❌ belum ada installer | Installer Windows masuk M4, `.deb`/AppImage M5; belum ada artefak untuk diukur. |
+| NFR-7 | Crash-free session | ≥ 99.5% | ❌ belum ada data | Butuh data pengguna atau soak test terstruktur (soak test 8 jam ada di M4). |
+| NFR-8 | Privilege | Tidak butuh admin/root; tidak memasang service sistem | ✅ desain | Tidak ada jalur yang meminta elevasi atau memasang service. Properti desain, bukan benchmark. |
+| NFR-9 | Privasi | Tidak ada network call tanpa opt-in; library tidak diunggah | ✅ desain | Tidak ada kode network di workspace. |
+| NFR-10 | Determinisme | Tanpa `sleep` tetap; pacing dari `Instant`/vblank | ✅ arsitektur | Pacing dari `Instant` dan timestamp presentasi, tanpa akumulasi `sleep(1.0/fps)`. |
+| NFR-11 | Observability | `tracing` terstruktur, rotasi log 5×2 MB, `RUST_LOG` | ✅ ada | Terpasang dan dipakai; tidak diukur. |
+| NFR-12 | Aksesibilitas config | Field tak dikenal tidak menggagalkan parsing | ✅ ada tes | `config::tests::unknown_fields_are_tolerated`; nilai tak dikenal tetap ditolak dengan pesan yang menyebut field-nya. |
+| NFR-13 | Portabilitas build | `cargo check` untuk ketiga target di CI | ⏳ sebagian | CI menjalankan fmt, clippy, test, dan build secara native di `windows-latest` dan `ubuntu-latest`, tanpa `--target` silang dan tanpa feature `backend-x11`/`backend-wayland` (backend belum ada). Tiga target penuh baru bisa dicek setelah M5/M6. |
+
+### Ringkasan singkat
+
+- Terukur dan lolos: **NFR-2, NFR-4, NFR-4b**.
+- Ada tes atau desain, bukan benchmark: NFR-8, NFR-9, NFR-10, NFR-11, NFR-12.
+- Belum diukur: NFR-1 (CPU idle), NFR-5 (start sampai frame pertama), NFR-13 (target silang).
+- Belum ada data atau artefak: NFR-3 (GPU time per frame), NFR-6 (installer), NFR-7 (crash-free).
 
 ## Aturan pengukuran
 

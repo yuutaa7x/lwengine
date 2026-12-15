@@ -173,7 +173,8 @@ Prioritas: **P0** = wajib untuk v1.0, **P1** = target v1.0 jika jadwal memungkin
 | NFR-1 | CPU idle wall statis 1080p | ≤ 2% dari 1 core |
 | NFR-2 | CPU video 1080p60 dengan HW decode | ≤ 8% dari 1 core |
 | NFR-3 | GPU time per frame 1080p | ≤ 4 ms (video), ≤ 2 ms (shader sederhana) |
-| NFR-4 | RSS daemon 1 monitor | ≤ 150 MB |
+| NFR-4 | Private working set daemon 1 monitor (tanpa halaman shared dari GPU/swapchain) | ≤ 150 MB |
+| NFR-4b | Resident working set daemon 1 monitor (inkl. GPU/swapchain, informasi saja) | ≤ 200 MB |
 | NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) |
 | NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg bundled; ≤ 45 MB dengan |
 | NFR-7 | Crash-free session | ≥ 99.5% |

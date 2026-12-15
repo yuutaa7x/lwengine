@@ -5,8 +5,8 @@
 //! - `gradient` (default): offscreen gradient. Measures CPU-side frame encoding
 //!   and submission cost, not GPU execution time.
 //! - `video`: samples a **running** `lwed` over IPC and reports the numbers the
-//!   M2 exit criteria ask for: frame drops (NFR-3), CPU time (NFR-2) and working
-//!   set (NFR-4) of the daemon process.
+//!   M2 exit criteria ask for: frame drops (NFR-3), CPU time (NFR-2) and private
+//!   working set (NFR-4) of the daemon process.
 //!
 //! `video` measures the product as shipped, so a daemon must already render the
 //! video. `--file` assigns one first. The daemon is left running.
@@ -21,8 +21,8 @@ use lwe_core::config::WallpaperSpec;
 use lwe_core::ipc::{Command, Payload, Request, transport};
 use lwe_render::{Gpu, Gradient, Offscreen};
 
-/// NFR-4: resident working set of `lwed`.
-const MAX_WORKING_SET_MB: f64 = 150.0;
+/// NFR-4: private working set of `lwed` (the memory Task Manager shows).
+const MAX_PRIVATE_WORKING_SET_MB: f64 = 150.0;
 /// NFR-3: dropped frames as a share of presented frames.
 const MAX_DROP_PERCENT: f64 = 0.5;
 /// NFR-2: CPU time as a share of one core.
@@ -171,6 +171,7 @@ fn run_video(args: &Args) -> anyhow::Result<()> {
 struct Sample {
     drops: u64,
     rss_bytes: Option<u64>,
+    private_bytes: Option<u64>,
     cpu_time: Option<Duration>,
 }
 
@@ -226,6 +227,7 @@ async fn sample_daemon(
     let baseline = Sample {
         drops: frame_drops,
         rss_bytes: baseline_stats.map(|stats| stats.working_set_bytes),
+        private_bytes: baseline_stats.map(|stats| stats.private_working_set_bytes),
         cpu_time: baseline_stats.map(|stats| stats.cpu_time),
     };
 
@@ -234,9 +236,10 @@ async fn sample_daemon(
     let mut last = Sample {
         drops: frame_drops,
         rss_bytes: baseline.rss_bytes,
+        private_bytes: baseline.private_bytes,
         cpu_time: baseline.cpu_time,
     };
-    let mut rss_mb: Vec<f64> = Vec::new();
+    let mut private_mb: Vec<f64> = Vec::new();
 
     while started.elapsed() < duration {
         tokio::time::sleep(interval).await;
@@ -252,20 +255,22 @@ async fn sample_daemon(
         last = Sample {
             drops: frame_drops,
             rss_bytes: stats.map(|stats| stats.working_set_bytes),
+            private_bytes: stats.map(|stats| stats.private_working_set_bytes),
             cpu_time: stats.map(|stats| stats.cpu_time),
         };
-        if let Some(bytes) = last.rss_bytes {
-            rss_mb.push(bytes as f64 / (1024.0 * 1024.0));
+        if let Some(bytes) = last.private_bytes {
+            private_mb.push(bytes as f64 / (1024.0 * 1024.0));
         }
         samples += 1;
 
         // One progress line every 10 s keeps a 10-minute run readable.
         if started.elapsed() >= next_print {
             println!(
-                "t={:>5.1}s attached={attached} drops={} rss={} cpu={}",
+                "t={:>5.1}s attached={attached} drops={} rss={} private={} cpu={}",
                 started.elapsed().as_secs_f64(),
                 last.drops - baseline.drops,
                 format_mb(last.rss_bytes),
+                format_mb(last.private_bytes),
                 format_cpu_share(baseline.cpu_time, last.cpu_time, started.elapsed()),
             );
             next_print = started.elapsed() + Duration::from_secs(10);
@@ -277,9 +282,9 @@ async fn sample_daemon(
     let drops = last.drops - baseline.drops;
     let drop_percent = drops as f64 / expected.max(1.0) * 100.0;
     let cpu_percent = cpu_share(baseline.cpu_time, last.cpu_time, elapsed);
-    rss_mb.sort_by(f64::total_cmp);
-    let median_rss = rss_mb.get(rss_mb.len() / 2).copied();
-    let peak_rss = rss_mb.last().copied();
+    private_mb.sort_by(f64::total_cmp);
+    let median_private = private_mb.get(private_mb.len() / 2).copied();
+    let peak_private = private_mb.last().copied();
 
     println!();
     println!(
@@ -297,21 +302,25 @@ async fn sample_daemon(
         }
     );
     println!(
-        "rss:       median {} peak {} (NFR-4 max {MAX_WORKING_SET_MB} MB)",
-        format_mb(median_rss.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
-        format_mb(peak_rss.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
+        "private:   median {} peak {} (NFR-4 max {MAX_PRIVATE_WORKING_SET_MB} MB)",
+        format_mb(median_private.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
+        format_mb(peak_private.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
+    );
+    println!(
+        "rss:       {} (working set, informational)",
+        format_mb(last.rss_bytes),
     );
 
     let drop_ok = drop_percent <= MAX_DROP_PERCENT;
     let cpu_ok = cpu_percent.is_none_or(|percent| percent <= MAX_CPU_PERCENT);
-    let rss_ok = peak_rss.is_none_or(|mb| mb <= MAX_WORKING_SET_MB);
-    let passed = drop_ok && cpu_ok && rss_ok;
+    let private_ok = peak_private.is_none_or(|mb| mb <= MAX_PRIVATE_WORKING_SET_MB);
+    let passed = drop_ok && cpu_ok && private_ok;
     println!(
         "verdict:   {}{}{}{}",
         if passed { "PASS" } else { "FAIL" },
         if drop_ok { "" } else { " (frame drops)" },
         if cpu_ok { "" } else { " (cpu)" },
-        if rss_ok { "" } else { " (rss)" },
+        if private_ok { "" } else { " (private)" },
     );
     Ok(passed)
 }

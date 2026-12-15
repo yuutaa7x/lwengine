@@ -34,7 +34,7 @@ default = ["backend-headless", "backend-win32"]
 backend-headless = []
 # Real Windows desktop backend (M1). Windows hosts only.
 backend-win32 = ["dep:windows"]
-# Remaining real backends land with their milestones (M4: x11, M5: wayland).
+# Remaining real backends land with their milestones (M5: x11, M6: wayland).
 
 # INV-1: this is the only crate allowed to use `unsafe`, because it wraps the
 # OS windowing API. Every block carries a SAFETY comment.

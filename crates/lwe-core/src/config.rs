@@ -168,8 +168,6 @@ impl<'de> Deserialize<'de> for WallpaperSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct General {
-    /// Upper bound for the render loop, in frames per second (1..=240).
-    pub fps_cap: u32,
     /// Pause rendering while an application is fullscreen.
     pub pause_on_fullscreen: bool,
     /// Pause rendering when on battery and charge percent is below this value.
@@ -182,7 +180,6 @@ pub struct General {
 impl Default for General {
     fn default() -> Self {
         Self {
-            fps_cap: 60,
             pause_on_fullscreen: true,
             pause_on_battery_below: 20,
             library: Vec::new(),
@@ -279,12 +276,6 @@ impl Config {
 
     /// Check value ranges and structural invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if !(1..=240).contains(&self.general.fps_cap) {
-            return Err(ConfigError::Invalid {
-                field: "general.fps_cap".to_owned(),
-                reason: format!("must be between 1 and 240, got {}", self.general.fps_cap),
-            });
-        }
         if self.media.max_height != 0
             && !(MIN_MEDIA_HEIGHT..=MAX_MEDIA_HEIGHT).contains(&self.media.max_height)
         {
@@ -437,7 +428,6 @@ mod tests {
 
     const SAMPLE: &str = r#"
 [general]
-fps_cap = 30
 pause_on_fullscreen = false
 pause_on_battery_below = 15
 library = ["C:/Wallpapers"]
@@ -454,7 +444,7 @@ wallpaper = "image:fallback.jpg"
     fn parses_sample_config() {
         let config: Config = toml::from_str(SAMPLE).expect("sample must parse");
         config.validate().expect("sample must be valid");
-        assert_eq!(config.general.fps_cap, 30);
+
         assert_eq!(config.monitors.len(), 1);
         let monitor = &config.monitors["DEL41A2:0x0A1B"];
         assert_eq!(monitor.fit, Some(Fit::Cover));
@@ -481,8 +471,7 @@ wallpaper = "image:fallback.jpg"
 
     #[test]
     fn missing_fields_fall_back_to_defaults() {
-        let config: Config = toml::from_str("[general]\nfps_cap = 45\n").expect("must parse");
-        assert_eq!(config.general.fps_cap, 45);
+        let config: Config = toml::from_str("[general]\n").expect("must parse");
         assert!(config.general.pause_on_fullscreen);
         assert_eq!(config.general.pause_on_battery_below, 20);
     }
@@ -492,7 +481,7 @@ wallpaper = "image:fallback.jpg"
         let config: Config = toml::from_str(
             r#"
 [general]
-fps_cap = 60
+pause_on_battery_below = 20
 future_option = true
 
 [monitor."X:0x1"]
@@ -521,10 +510,13 @@ wallpaper = "hologram:x.bin"
     }
 
     #[test]
-    fn zero_fps_is_invalid() {
-        let config: Config = toml::from_str("[general]\nfps_cap = 0\n").expect("must parse");
-        let error = config.validate().expect_err("fps_cap 0 must be rejected");
-        assert!(error.to_string().contains("general.fps_cap"));
+    fn removed_fps_cap_field_still_loads() {
+        // The old config schema had `general.fps_cap`; existing files must keep
+        // loading after it was removed.
+        let config: Config = toml::from_str("[general]\nfps_cap = 60\n").expect("must parse");
+        config
+            .validate()
+            .expect("a removed field must not break validation");
     }
 
     #[test]
@@ -634,13 +626,14 @@ wallpaper = "hologram:x.bin"
         ));
         let path = dir.join("config.toml");
         let mut config = Config::default();
-        config.general.fps_cap = 30;
+        config.general.pause_on_battery_below = 30;
+
         config.save(&path).expect("first save must succeed");
-        config.general.fps_cap = 45;
+        config.general.pause_on_battery_below = 45;
         config.save(&path).expect("second save must succeed");
 
         let loaded = Config::load(&path).expect("must reload");
-        assert_eq!(loaded.general.fps_cap, 45);
+        assert_eq!(loaded.general.pause_on_battery_below, 45);
         assert!(
             !path.with_extension("toml.tmp").exists(),
             "temp left behind"

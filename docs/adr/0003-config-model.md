@@ -32,7 +32,6 @@ safe to commit to dotfiles, and tolerant of version skew between `lwe` and
 
 ```toml
 [general]
-fps_cap = 60
 pause_on_fullscreen = true
 pause_on_battery_below = 20
 library = ["~/Pictures/Wallpapers"]
@@ -51,8 +50,10 @@ wallpaper = "image:fallback.jpg"
   index so `video:aurora.mp4` resolves by name.
 - Changing the hash input changes every monitor ID. That is a breaking change
   and requires a migration note.
-- `fps_cap` is validated to 1..=240; `pause_on_battery_below = 0` disables the
-  battery rule rather than meaning "always pause".
+- `pause_on_battery_below = 0` disables the battery rule rather than meaning
+  "always pause".
+- `fps_cap` was removed: video paces itself by its presentation timestamps and
+  animated shaders run at a fixed 60 Hz.
 
 ## Alternatives considered
 

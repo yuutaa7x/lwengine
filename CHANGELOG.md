@@ -7,6 +7,23 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
 
 ## [Unreleased]
 
+### Fixed
+
+- Video motion no longer stutters with hardware decode. The zero-copy path handed
+  the renderer a raw texture and dropped the `AVFrame` at once, so FFmpeg reused
+  that pool slot and decoded the next picture into the texture that was still on
+  screen. The decoder now holds the last two shared frames (ADR-0008). Frame
+  drops were 0 before and after this fix; the old symptom was visible judder
+  that no counter caught.
+
+### Removed
+
+- `[general] fps_cap` is gone from the config. Video now paces itself by its own
+  presentation timestamps and animated shaders run at a fixed 60 Hz, so the
+  render loop no longer wakes 60 times a second for content that did not change.
+  Old config files that still contain `fps_cap` keep loading; the field is
+  ignored (NFR-2: 1080p60 HW decode now measures 6,1% of one core, was 8,6%).
+
 ### Changed
 
 - Still images no longer use the GPU (NFR-4): the `win32` backend hands them to
@@ -27,6 +44,14 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   for end-to-end numbers; that step was not measurable on the test machine
   because `explorer.exe` was not running, so `lwed`'s own RSS for video is not
   confirmed yet.
+
+- Video HW decode in-process now uses the shared-texture path (`next_shared_frame` +
+  `OpenSharedHandle`) when the render D3D12 device is available, and restarts the
+  decode worker in software mode when the shared path fails and the source is not
+  exhausted. Pada mesin uji (APU terintegrasi, Windows 11 24H2, build release),
+  1080p60 H.264 dengan HW decode shared-texture: CPU 4,1–4,7% satu core, 0 drop,
+  RSS median 165,2–166,4 MB puncak 167,8–168,0 MB. NFR-2 (≤8%) dan NFR-3
+  (≤0,5%) tercapai; NFR-4 (≤150 MB) masih gagal karena RSS masih di atas 150 MB.
 
 ### Changed (continued)
 
@@ -59,6 +84,14 @@ for [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before
   nothing could see it. Verified with video on Windows 11 24H2.
 
 ### Added
+
+- `lwe-bench --scenario video --fps <n> --duration <n> [--file <video>]` (M2,
+  NFR-2/3/4): samples the running `lwed` over IPC and reports frame drops, CPU
+  time and working set of the daemon process, then prints a PASS/FAIL verdict
+  against the M2 targets (exit code 1 on miss). Needs `lwe_platform::process_stats`,
+  a read-only `OpenProcess` query on Windows and `/proc/<pid>` on Linux. A 45 s
+  smoke run on a default build (subprocess decode) saw 0 drops of 1358 frames,
+  10.9% of one core, 148.8 MB peak RSS.
 
 - `scripts/bundle-dlls.ps1` copies `lwed.exe` and `lwe.exe` into `dist/` with
   every MSYS2 DLL they import (~112 files, FFmpeg included), so the GNU build

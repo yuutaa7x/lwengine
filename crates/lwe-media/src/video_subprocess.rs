@@ -1,7 +1,8 @@
+use std::fmt;
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::io::BufReader;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 
 /// Program used to decode. Overridable for tests and unusual installs.
@@ -121,25 +122,50 @@ pub fn probe(path: &Path, max_height: u32, hw: HwAccel) -> Result<VideoInfo, Med
 // (The duplicate will fail. Instead, delete the first probe fn.)
 
 /// A running `ffmpeg` pipe that yields NV12 frames one at a time.
-#[derive(Debug)]
 pub struct VideoDecoder {
     child: Child,
-    stdout: BufReader<ChildStdout>,
+    /// Raw frame pipe. No `BufReader`: it would copy every frame one extra time,
+    /// and a 1080p NV12 frame is 3 MB. A caller may hand in its own pipe (see
+    /// [`VideoDecoder::open_with`]) so the kernel buffer is big enough to
+    /// deliver a frame in a few reads.
+    stdout: Box<dyn Read + Send>,
     width: u32,
     height: u32,
     luma_bytes: usize,
     chroma_bytes: usize,
 }
 
+impl fmt::Debug for VideoDecoder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoDecoder")
+            .field("size", &(self.width, self.height))
+            .finish_non_exhaustive()
+    }
+}
+
 impl VideoDecoder {
     pub fn open(path: &Path, info: &VideoInfo) -> Result<Self, MediaError> {
+        Self::open_with(path, info, None)
+    }
+
+    /// Open a decoder, writing the child's stdout into `pipe` when given.
+    ///
+    /// The caller builds the pipe (for example with
+    /// `lwe_platform::piped_child_stdout`) so it can size the kernel buffer:
+    /// a default pipe delivers a 3 MB frame in ~60 reads, which costs CPU at
+    /// 30 fps. Passing `None` uses `Stdio::piped`.
+    pub fn open_with(
+        path: &Path,
+        info: &VideoInfo,
+        pipe: Option<(Stdio, File)>,
+    ) -> Result<Self, MediaError> {
         let size = format!("{}:{}", info.width, info.height);
         let mut child = Command::new(decode_program());
         child.args(["-v", "error", "-nostdin", "-threads", "1"]);
         if let Some(hwaccel) = info.hwaccel {
             child.args(["-hwaccel", hwaccel]);
         }
-        let mut child = child
+        child
             .arg("-i")
             .arg(path)
             .args([
@@ -149,20 +175,38 @@ impl VideoDecoder {
                 "-fps_mode", "passthrough", "pipe:1",
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                MediaError::Tool(format!(
-                    "spawning `{}` (install FFmpeg and put it on PATH, or set LWE_FFMPEG): {error}",
-                    decode_program()
-                ))
-            })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| MediaError::Tool("ffmpeg produced no stdout pipe".to_owned()))?;
-        let stdout = BufReader::with_capacity(1 << 20, stdout);
+            .stderr(Stdio::piped());
+        let mut given = None;
+        match pipe {
+            Some((stdio, reader)) => {
+                child.stdout(stdio);
+                given = Some(reader);
+            }
+            None => {
+                child.stdout(Stdio::piped());
+            }
+        }
+        let mut child = child.spawn().map_err(|error| {
+            MediaError::Tool(format!(
+                "spawning `{}` (install FFmpeg and put it on PATH, or set LWE_FFMPEG): {error}",
+                decode_program()
+            ))
+        })?;
+        let stdout: Box<dyn Read + Send> = match given {
+            Some(reader) => {
+                // Wrap the caller-provided pipe with a 1 MB BufReader to turn many
+                // small reads into fewer larger ones. The extra copy is small
+                // relative to a 3 MB NV12 frame and saves CPU on read syscalls.
+                Box::new(std::io::BufReader::with_capacity(1 << 20, reader))
+            }
+            None => Box::new(
+                child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| MediaError::Tool("ffmpeg produced no stdout pipe".to_owned()))?,
+            ),
+        };
+
         Ok(Self {
             child,
             stdout,

@@ -61,14 +61,26 @@ impl Gpu {
     }
 
     /// Pick an adapter that can render offscreen and create a device for it.
+    /// Prefer D3D12 so FFmpeg's D3D12VA shared-texture path can be used.
     fn ensure_device_without_surface(&mut self) -> Result<(), RenderError> {
         let instance = self.ensure_instance();
+        // Try the normal request first; if it returns a non-D3D12 adapter,
+        // fall back to an explicit D3D12 adapter from enumerate.
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
         }))
         .ok_or_else(|| RenderError::NoAdapter("no GPU adapter is available".to_owned()))?;
+        let adapter = if cfg!(windows) && adapter.get_info().backend != wgpu::Backend::Dx12 {
+            instance
+                .enumerate_adapters(wgpu::Backends::DX12)
+                .into_iter()
+                .find(|a| a.get_info().backend == wgpu::Backend::Dx12)
+                .unwrap_or(adapter)
+        } else {
+            adapter
+        };
         self.create_device(adapter)
     }
 
@@ -116,19 +128,38 @@ impl Gpu {
         }
 
         // Find an adapter that can present to this surface.
+        // Prefer D3D12 so the shared-texture decode path works.
         let mut found = None;
-        for force_fallback_adapter in [false, true] {
-            let instance = self.ensure_instance();
-            let adapter =
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    force_fallback_adapter,
-                    compatible_surface: Some(surface),
-                }));
-            if let Some(adapter) = adapter {
-                if presents(&adapter) {
-                    found = Some(adapter);
-                    break;
+        if cfg!(windows) {
+            for force_fallback_adapter in [false, true] {
+                let instance = self.ensure_instance();
+                let adapter =
+                    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        force_fallback_adapter,
+                        compatible_surface: Some(surface),
+                    }));
+                if let Some(adapter) = adapter {
+                    if presents(&adapter) {
+                        found = Some(adapter);
+                        break;
+                    }
+                }
+            }
+            if found.is_none() || found.as_ref().unwrap().get_info().backend != wgpu::Backend::Dx12
+            {
+                // Fall back to an explicit D3D12 adapter if the first pass did
+                // not yield one.
+                let instance = self.ensure_instance();
+                if let Some(d3d12) = instance
+                    .enumerate_adapters(wgpu::Backends::DX12)
+                    .into_iter()
+                    .find(|a| {
+                        a.get_info().backend == wgpu::Backend::Dx12
+                            && !surface.get_capabilities(a).formats.is_empty()
+                    })
+                {
+                    found = Some(d3d12);
                 }
             }
         }

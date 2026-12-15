@@ -1,29 +1,79 @@
-//! `lwe-bench` — minimal performance harness.
+//! `lwe-bench` — performance harness.
 //!
-//! M0 scenario: offscreen gradient. Measures CPU-side frame encoding and
-//! submission cost, not GPU execution time. Broader scenarios arrive with the
-//! media pipeline (M2).
+//! Two scenarios:
+//!
+//! - `gradient` (default): offscreen gradient. Measures CPU-side frame encoding
+//!   and submission cost, not GPU execution time.
+//! - `video`: samples a **running** `lwed` over IPC and reports the numbers the
+//!   M2 exit criteria ask for: frame drops (NFR-3), CPU time (NFR-2) and working
+//!   set (NFR-4) of the daemon process.
+//!
+//! `video` measures the product as shipped, so a daemon must already render the
+//! video. `--file` assigns one first. The daemon is left running.
 
-use std::time::Instant;
+use std::path::PathBuf;
+use std::str::FromStr as _;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
 use clap::Parser;
+use lwe_core::config::WallpaperSpec;
+use lwe_core::ipc::{Command, Payload, Request, transport};
 use lwe_render::{Gpu, Gradient, Offscreen};
+
+/// NFR-4: resident working set of `lwed`.
+const MAX_WORKING_SET_MB: f64 = 150.0;
+/// NFR-3: dropped frames as a share of presented frames.
+const MAX_DROP_PERCENT: f64 = 0.5;
+/// NFR-2: CPU time as a share of one core.
+const MAX_CPU_PERCENT: f64 = 8.0;
 
 #[derive(Debug, Parser)]
 #[command(name = "lwe-bench", version, about = "LWEngine benchmarks")]
 struct Args {
-    /// Number of measured frames.
+    /// Scenario: `gradient` (offscreen submit cost) or `video` (running `lwed`).
+    #[arg(long, default_value = "gradient", value_parser = ["gradient", "video"])]
+    scenario: String,
+
+    /// Number of measured frames (`gradient`).
     #[arg(long, default_value_t = 300)]
     frames: u32,
 
-    /// Target size as WIDTHxHEIGHT.
+    /// Target size as WIDTHxHEIGHT (`gradient`).
     #[arg(long, default_value = "1920x1080")]
     size: String,
+
+    /// How long to sample: `30s`, `10m`, `1h`, or plain seconds (`video`).
+    #[arg(long, default_value = "60s")]
+    duration: String,
+
+    /// Sampling interval, same syntax as `--duration` (`video`).
+    #[arg(long, default_value = "1s")]
+    interval: String,
+
+    /// Source frame rate of the video; used to count expected frames (`video`).
+    #[arg(long, default_value_t = 30.0)]
+    fps: f64,
+
+    /// Assign this video to every monitor before sampling (`video`).
+    #[arg(long, value_name = "FILE")]
+    file: Option<PathBuf>,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if args.scenario == "video" {
+        run_video(&args)
+    } else {
+        run_gradient(&args)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// gradient: offscreen submit cost
+// ---------------------------------------------------------------------------
+
+fn run_gradient(args: &Args) -> anyhow::Result<()> {
     if args.frames == 0 {
         bail!("--frames must be greater than zero");
     }
@@ -92,6 +142,222 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// video: end-to-end sample of a running daemon
+// ---------------------------------------------------------------------------
+
+fn run_video(args: &Args) -> anyhow::Result<()> {
+    let duration = parse_duration(&args.duration)?;
+    let interval = parse_duration(&args.interval)?;
+    if args.fps <= 0.0 {
+        bail!("--fps must be greater than zero");
+    }
+    if interval.is_zero() || duration.is_zero() {
+        bail!("--duration and --interval must be greater than zero");
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building the tokio runtime")?;
+    let passed = runtime.block_on(sample_daemon(args, duration, interval))?;
+    if !passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// One sample of the daemon's live counters.
+struct Sample {
+    drops: u64,
+    rss_bytes: Option<u64>,
+    cpu_time: Option<Duration>,
+}
+
+async fn sample_daemon(
+    args: &Args,
+    duration: Duration,
+    interval: Duration,
+) -> anyhow::Result<bool> {
+    let Payload::Pong { pid, version, .. } = send(1, Command::Ping).await? else {
+        bail!("lwed answered `ping` with an unexpected payload");
+    };
+    println!(
+        "lwe-bench: lwed {version} (pid {pid}), target {} fps",
+        args.fps
+    );
+
+    if let Some(file) = &args.file {
+        // `absolute` keeps a normal `C:\...` form; `canonicalize` would add the
+        // `\\?\` verbatim prefix on Windows and store it in the config.
+        let path =
+            std::path::absolute(file).with_context(|| format!("resolving `{}`", file.display()))?;
+        let spec = WallpaperSpec::from_str(&format!("video:{}", path.display()))
+            .context("building a video wallpaper spec")?;
+        send(
+            2,
+            Command::SetWallpaper {
+                monitor: None,
+                all: true,
+                spec,
+                fit: None,
+            },
+        )
+        .await?;
+        println!("assigned:  {}", path.display());
+    }
+
+    let Payload::Status {
+        frame_drops,
+        attached,
+        ..
+    } = send(3, Command::Status).await?
+    else {
+        bail!("lwed answered `status` with an unexpected payload");
+    };
+    if attached == 0 {
+        bail!(
+            "no monitor is rendering; start a video with `lwe set video:<file> --all` or pass --file"
+        );
+    }
+
+    let started = Instant::now();
+    let baseline_stats = lwe_platform::process_stats(pid);
+    let baseline = Sample {
+        drops: frame_drops,
+        rss_bytes: baseline_stats.map(|stats| stats.working_set_bytes),
+        cpu_time: baseline_stats.map(|stats| stats.cpu_time),
+    };
+
+    let mut samples = 0u32;
+    let mut next_print = Duration::ZERO;
+    let mut last = Sample {
+        drops: frame_drops,
+        rss_bytes: baseline.rss_bytes,
+        cpu_time: baseline.cpu_time,
+    };
+    let mut rss_mb: Vec<f64> = Vec::new();
+
+    while started.elapsed() < duration {
+        tokio::time::sleep(interval).await;
+        let Payload::Status {
+            frame_drops,
+            attached,
+            ..
+        } = send(10 + u64::from(samples), Command::Status).await?
+        else {
+            bail!("lwed answered `status` with an unexpected payload");
+        };
+        let stats = lwe_platform::process_stats(pid);
+        last = Sample {
+            drops: frame_drops,
+            rss_bytes: stats.map(|stats| stats.working_set_bytes),
+            cpu_time: stats.map(|stats| stats.cpu_time),
+        };
+        if let Some(bytes) = last.rss_bytes {
+            rss_mb.push(bytes as f64 / (1024.0 * 1024.0));
+        }
+        samples += 1;
+
+        // One progress line every 10 s keeps a 10-minute run readable.
+        if started.elapsed() >= next_print {
+            println!(
+                "t={:>5.1}s attached={attached} drops={} rss={} cpu={}",
+                started.elapsed().as_secs_f64(),
+                last.drops - baseline.drops,
+                format_mb(last.rss_bytes),
+                format_cpu_share(baseline.cpu_time, last.cpu_time, started.elapsed()),
+            );
+            next_print = started.elapsed() + Duration::from_secs(10);
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let expected = elapsed.as_secs_f64() * args.fps;
+    let drops = last.drops - baseline.drops;
+    let drop_percent = drops as f64 / expected.max(1.0) * 100.0;
+    let cpu_percent = cpu_share(baseline.cpu_time, last.cpu_time, elapsed);
+    rss_mb.sort_by(f64::total_cmp);
+    let median_rss = rss_mb.get(rss_mb.len() / 2).copied();
+    let peak_rss = rss_mb.last().copied();
+
+    println!();
+    println!(
+        "sampled:   {:.1}s in {samples} samples",
+        elapsed.as_secs_f64()
+    );
+    println!(
+        "frames:    {expected:.0} expected, {drops} dropped ({drop_percent:.2}%, NFR-3 max {MAX_DROP_PERCENT}%)"
+    );
+    println!(
+        "cpu:       {} (NFR-2 max {MAX_CPU_PERCENT}% of one core)",
+        match cpu_percent {
+            Some(percent) => format!("{percent:.1}%"),
+            None => "unavailable".to_owned(),
+        }
+    );
+    println!(
+        "rss:       median {} peak {} (NFR-4 max {MAX_WORKING_SET_MB} MB)",
+        format_mb(median_rss.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
+        format_mb(peak_rss.map(|mb| (mb * 1024.0 * 1024.0) as u64)),
+    );
+
+    let drop_ok = drop_percent <= MAX_DROP_PERCENT;
+    let cpu_ok = cpu_percent.is_none_or(|percent| percent <= MAX_CPU_PERCENT);
+    let rss_ok = peak_rss.is_none_or(|mb| mb <= MAX_WORKING_SET_MB);
+    let passed = drop_ok && cpu_ok && rss_ok;
+    println!(
+        "verdict:   {}{}{}{}",
+        if passed { "PASS" } else { "FAIL" },
+        if drop_ok { "" } else { " (frame drops)" },
+        if cpu_ok { "" } else { " (cpu)" },
+        if rss_ok { "" } else { " (rss)" },
+    );
+    Ok(passed)
+}
+
+fn format_mb(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(bytes) => format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)),
+        None => "unavailable".to_owned(),
+    }
+}
+
+fn format_cpu_share(
+    baseline: Option<Duration>,
+    last: Option<Duration>,
+    elapsed: Duration,
+) -> String {
+    match cpu_share(baseline, last, elapsed) {
+        Some(percent) => format!("{percent:.1}%"),
+        None => "unavailable".to_owned(),
+    }
+}
+
+/// CPU time in the window as a share of one core.
+fn cpu_share(baseline: Option<Duration>, last: Option<Duration>, elapsed: Duration) -> Option<f64> {
+    let used = last?.saturating_sub(baseline?);
+    let wall = elapsed.as_secs_f64();
+    (wall > 0.0).then(|| used.as_secs_f64() / wall * 100.0)
+}
+
+async fn send(id: u64, command: Command) -> anyhow::Result<Payload> {
+    let response = transport::call(&Request { id, command })
+        .await
+        .with_context(|| format!("talking to lwed over {}", transport::endpoint_description()))?;
+    if !response.ok {
+        bail!(
+            "lwed refused the request: {}",
+            response.error.unwrap_or_else(|| "unknown error".to_owned())
+        );
+    }
+    response.payload.context("lwed sent no payload")
+}
+
+// ---------------------------------------------------------------------------
+// parsing helpers
+// ---------------------------------------------------------------------------
+
 fn parse_size(value: &str) -> anyhow::Result<(u32, u32)> {
     let (width, height) = value
         .split_once('x')
@@ -108,4 +374,25 @@ fn parse_size(value: &str) -> anyhow::Result<(u32, u32)> {
         bail!("size components must be greater than zero");
     }
     Ok((width, height))
+}
+
+/// `30s`, `10m`, `1h`, or plain seconds.
+fn parse_duration(value: &str) -> anyhow::Result<Duration> {
+    let value = value.trim();
+    let (digits, unit) = if let Some(rest) = value.strip_suffix('h') {
+        (rest, 3600.0)
+    } else if let Some(rest) = value.strip_suffix('m') {
+        (rest, 60.0)
+    } else if let Some(rest) = value.strip_suffix('s') {
+        (rest, 1.0)
+    } else {
+        (value, 1.0)
+    };
+    let amount: f64 = digits.trim().parse().with_context(|| {
+        format!("invalid duration `{value}`; expected e.g. `30s`, `10m`, or `1h`")
+    })?;
+    if amount.is_nan() || amount < 0.0 {
+        bail!("duration `{value}` must not be negative");
+    }
+    Ok(Duration::from_secs_f64(amount * unit))
 }

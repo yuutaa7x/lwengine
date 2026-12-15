@@ -46,6 +46,144 @@ pub fn process_working_set_bytes() -> Option<u64> {
     Some(resident_pages * 4096)
 }
 
+/// CPU time and resident memory of a process.
+///
+/// Diagnostic only: `lwe-bench` samples the running daemon with it (NFR-2,
+/// NFR-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessStats {
+    /// Resident working set in bytes.
+    pub working_set_bytes: u64,
+    /// Total CPU time (user plus kernel) since the process started.
+    pub cpu_time: std::time::Duration,
+}
+
+/// Read [`ProcessStats`] for another process (Windows `OpenProcess`).
+///
+/// Returns `None` when the OS refuses the query (process gone, no permission),
+/// never panics.
+#[cfg(windows)]
+pub fn process_stats(pid: u32) -> Option<ProcessStats> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// `FILETIME` is 100 ns ticks split across two `u32` fields.
+    fn ticks(value: FILETIME) -> u64 {
+        (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
+    }
+
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: the handle is opened with query-only rights and closed exactly
+    // once below; all four `FILETIME` out-parameters and the counter struct are
+    // owned locals that outlive their calls, with the struct size passed in.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let memory_ok = GetProcessMemoryInfo(
+            handle,
+            &mut counters,
+            std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+        .is_ok();
+        let cpu_ok =
+            GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(handle);
+        if !memory_ok {
+            return None;
+        }
+        let cpu_time = if cpu_ok {
+            std::time::Duration::from_nanos((ticks(kernel) + ticks(user)).saturating_mul(100))
+        } else {
+            std::time::Duration::ZERO
+        };
+        Some(ProcessStats {
+            working_set_bytes: counters.WorkingSetSize as u64,
+            cpu_time,
+        })
+    }
+}
+
+/// Read [`ProcessStats`] for another process (Linux `/proc/<pid>`).
+///
+/// Returns `None` when the process is gone or `/proc` is unreadable.
+#[cfg(not(windows))]
+pub fn process_stats(pid: u32) -> Option<ProcessStats> {
+    /// `USER_HZ`; Linux reports CPU time in these ticks (100 per second).
+    const TICKS_PER_SECOND: u64 = 100;
+
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+
+    // `comm` may contain spaces, so fields are counted after the last `)`.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+
+    Some(ProcessStats {
+        working_set_bytes: resident_pages * 4096,
+        cpu_time: std::time::Duration::from_millis((utime + stime) * 1000 / TICKS_PER_SECOND),
+    })
+}
+
+/// A pipe with a large kernel buffer, to hand to a child process as its stdout.
+///
+/// `Stdio::piped` creates a pipe with the system default buffer (tens of
+/// kilobytes), so a 1080p NV12 frame (3 MB) arrives in ~60 `read` calls. Each
+/// call costs a syscall and a copy, which is measurable CPU at 30 fps (NFR-2).
+/// With a buffer of one megabyte the same frame arrives in a few reads.
+///
+/// Returns the child's end plus our read end, or `None` when the platform has
+/// no way to size a pipe; callers then fall back to `Stdio::piped`.
+#[cfg(windows)]
+pub fn piped_child_stdout(capacity: u32) -> Option<(std::process::Stdio, std::fs::File)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+    use windows::Win32::Foundation::{HANDLE, TRUE};
+    use windows::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows::Win32::System::Pipes::CreatePipe;
+
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: TRUE,
+    };
+    let mut read = HANDLE::default();
+    let mut write = HANDLE::default();
+    // SAFETY: both handles are out-parameters owned by this function, the
+    // attributes struct outlives the call, and each handle is converted into an
+    // `OwnedHandle` exactly once so it is closed once.
+    unsafe {
+        if CreatePipe(&mut read, &mut write, Some(&attributes), capacity).is_err() {
+            return None;
+        }
+    }
+    // SAFETY: `CreatePipe` succeeded, so both handles are live and owned here.
+    let (read, write) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(read.0 as RawHandle),
+            OwnedHandle::from_raw_handle(write.0 as RawHandle),
+        )
+    };
+    Some((std::process::Stdio::from(write), std::fs::File::from(read)))
+}
+
+/// Unix pipes are not resizable, and a 64 KB buffer costs far less there, so
+/// the decoder keeps `Stdio::piped`.
+#[cfg(not(windows))]
+pub fn piped_child_stdout(_capacity: u32) -> Option<(std::process::Stdio, std::fs::File)> {
+    None
+}
+
 /// Opaque handle to a render surface owned by a backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceHandle(pub u64);

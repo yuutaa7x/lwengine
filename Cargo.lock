@@ -1091,7 +1091,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "lwe-core",
+ "lwe-platform",
  "lwe-render",
+ "tokio",
 ]
 
 [[package]]

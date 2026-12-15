@@ -109,6 +109,16 @@ unsafe fn set_d3d12_frame_flags(name: &str, hw_device_ctx: *mut ffmpeg::ffi::AVB
 #[cfg(not(windows))]
 unsafe fn set_d3d12_frame_flags(_name: &str, _hw_device_ctx: *mut ffmpeg::ffi::AVBufferRef) {}
 
+/// Decoded surfaces the decoder keeps alive for the renderer.
+///
+/// A shared frame is handed to the renderer as a raw texture, and the renderer
+/// keeps sampling it until the next frame is imported. If nothing holds the
+/// `AVFrame`, FFmpeg returns that pool slot to the decoder, which then writes
+/// the *next* picture into the texture on screen. Two slots cover the frame
+/// being displayed and the one on its way.
+#[cfg(windows)]
+const HELD_SHARED_FRAMES: usize = 2;
+
 fn is_hw_pixel(fmt: ffmpeg::util::format::Pixel) -> bool {
     matches!(
         fmt,
@@ -242,6 +252,12 @@ pub struct VideoDecoder {
     target_h: u32,
     hw_device_ctx: *mut ffmpeg::ffi::AVBufferRef,
     external_device: bool,
+    /// Hardware frames whose texture the renderer may still be sampling.
+    /// Dropping one hands its pool slot back to the decoder.
+    #[cfg(windows)]
+    held: std::collections::VecDeque<ffmpeg::util::frame::video::Video>,
+    /// Set once the size of the decoder's surface pool has been logged.
+    pool_logged: bool,
     eof_sent: bool,
     luma_bytes: usize,
     chroma_bytes: usize,
@@ -317,6 +333,9 @@ unsafe {
             target_h: info.height,
             hw_device_ctx,
             external_device,
+            #[cfg(windows)]
+            held: std::collections::VecDeque::with_capacity(HELD_SHARED_FRAMES + 1),
+            pool_logged: false,
             eof_sent: false,
             luma_bytes: VideoFrame::luma_bytes(info.width, info.height),
             chroma_bytes: VideoFrame::chroma_bytes(info.width, info.height),
@@ -347,12 +366,29 @@ unsafe {
             let mut frame = ffmpeg::util::frame::video::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
+                    tracing::debug!("next_shared_frame: received frame format={:?}", frame.format());
                     if !is_hw_pixel(frame.format()) {
                         // Software frame: no shared texture; fall back to CPU path.
+                        tracing::debug!("next_shared_frame: software frame, returning None");
                         return Ok(None);
                     }
                     let width = frame.width();
                     let height = frame.height();
+                    tracing::debug!(width, height, "next_shared_frame: hw frame");
+                    if !self.pool_logged {
+                        self.pool_logged = true;
+                        // SAFETY: FFmpeg C FFI; the frame owns this context.
+                        unsafe {
+                            let hwfc = (*frame.as_ptr()).hw_frames_ctx;
+                            if !hwfc.is_null() {
+                                let fc = (*hwfc).data as *mut ffmpeg::ffi::AVHWFramesContext;
+                                tracing::debug!(
+                                    initial_pool_size = (*fc).initial_pool_size,
+                                    "video: decoder surface pool"
+                                );
+                            }
+                        }
+                    }
                     // SAFETY: FFmpeg C FFI; data[0] holds the texture pointer for HW frames.
                     let (texture_ptr, src_subresource) = if frame.format() == ffmpeg::util::format::Pixel::D3D12 {
                         unsafe {
@@ -446,7 +482,15 @@ unsafe {
                         (unsafe { create_shared_texture_handle(device_ptr, texture_ptr, src_subresource) }?, 0)
                     };
                     if resource_ptr == 0 && handle.0.is_null() {
+                        tracing::debug!("next_shared_frame: failed to create shared handle");
                         return Ok(None);
+                    }
+                    tracing::debug!(width, height, handle = handle.0 as isize, resource_ptr, "next_shared_frame: success");
+                    // Keep the frame (and therefore its pool slot) alive until the
+                    // renderer has moved on to a newer texture.
+                    self.held.push_back(frame);
+                    while self.held.len() > HELD_SHARED_FRAMES {
+                        self.held.pop_front();
                     }
                     return Ok(Some(SharedFrame {
                         width,
@@ -687,6 +731,9 @@ unsafe fn create_d3d12_shared_handle(
     let handle = unsafe {
         device.CreateSharedHandle(resource, None, 0x10000000, windows::core::PCWSTR::null())
     };
-    let handle = handle.map_err(|e| MediaError::Decode(format!("CreateSharedHandle: {e}")))?;
+    let handle = handle.map_err(|e| {
+        tracing::debug!("CreateSharedHandle failed: {:?}", e);
+        MediaError::Decode(format!("CreateSharedHandle: {e}"))
+    })?;
     Ok(handle)
 }

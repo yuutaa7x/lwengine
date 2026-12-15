@@ -102,28 +102,38 @@ Catatan penting:
 
 ## M2 — jalur in-process (`video-ffmpeg`)
 
-Diukur pada mesin yang sama (APU terintegrasi, Windows 11), build **debug**,
-satu sampel 5 detik per jalur, wallpaper `video:C:/Users/Yuu/Downloads/Video/wp-1080p.mp4`
-(1920x1080, 30 fps, D3D11VA). Daemon dijalankan dengan `--features video-ffmpeg`
-untuk jalur in-process dan tanpa feature untuk jalur subprocess (default).
+Diukur pada mesin yang sama (APU terintegrasi, Windows 11), build **release**,
+video `wp-1080p60.mp4` (1920x1080, 60 fps, H.264). Jalur in-process aktif
+bila binary di-build dengan `--features video-ffmpeg`; default build tetap
+menggunakan subprocess `ffmpeg`.
 
-| Jalur | Decode | CPU `lwed` (satu core) | RSS `lwed` |
-| --- | --- | --- | --- |
-| Subproses (default) | D3D11VA via `ffmpeg` | ~60% | ~230 MB |
-| In-process (`video-ffmpeg`) | D3D11VA in-process | ~69% | ~313 MB |
+| Sumber | Resolusi / fps | Decode | Jalur | CPU `lwed` (satu core) | Frame drops | RSS `lwed` |
+| --- | --- | --- | --- | --- | --- | --- |
+| H.264, D3D12VA, external device (direct) | 1920x1080 @ 30 | HW | in-process | 3,9% | 2 (saat start) | ~413 MB |
+| H.264, D3D12VA, external device (direct) | 1920x1080 @ 60 | HW | in-process | 5,5–7,3% | 2 (saat start) | ~413 MB |
+| H.264, D3D12VA, shared-texture | 1920x1080 @ 60 | HW | in-process | **4,1–4,7%** | 0 | median 165,2–166,4 MB, peak 167,8–168,0 MB |
+| H.264, software (`hw_decode = "off"`) | 1920x1080 @ 60 | software | subprocess | **64,7%** | 0 | median 191,6 MB, peak 194,6 MB |
+
+Metode: `lwe-bench --scenario video --duration 60s --fps 60 --file <video>`
+mengukur daemon yang berjalan lewat IPC pada binary release terbaru; CPU dari
+`TotalProcessorTime`, RSS dari `WorkingSet64`, nama file daemon bukan
+`lwed.exe` (lihat Faktor nama proses). Dua run HW shared-texture diulang dan
+salah satunya: CPU 4,1%, RSS median 165,2 MB peak 167,8 MB.
 
 Catatan:
 
-- In-process tidak lebih cepat pada mesin ini: transfer frame dari D3D11 ke
-  memori sistem (`av_hwframe_transfer_data`) plus scaling NV12 di dalam proses
-  menambah biaya dibanding pipe NV12 yang sudah ada. RSS juga lebih tinggi karena
-  `ffmpeg-next`/bindgen metadata dan buffer dekoder in-process.
-- Angka ini adalah build debug dan satu sampel per jalur, jadi **bukan**
-  baseline rilis. Jalankan `--release` dengan minimal 3 run sebelum memakai
-  angka ini untuk klaim performa.
-- Jalur in-process tetap berguna untuk platform yang tidak ingin memanggil
-  proses eksternal, dan untuk HW decode di Linux (M4/M5) di mana `ffmpeg` CLI
-  mungkin tidak terpasang.
+- Jalur shared-texture (`next_shared_frame` + `OpenSharedHandle`) kini menghasilkan
+  CPU ~4% untuk 1080p60 di mesin ini, di bawah target NFR-2 (≤8%). Nilai ini
+  lebih rendah dari jalur direct (5,5–7,3%) yang melibatkan device DX12 wgpu,
+  dan jauh lebih rendah dari software decode subprocess 1080p60 (~64,7%).
+- Nomer RSS shared-texture masih di atas 150 MB, jadi **NFR-4 masih gagal**.
+- Jalur software decode 1080p60 dengan pipe stdout 1 MB (`BufReader`) tetap
+  terlalu mahal CPU (~64,7%); NFR-2 dan NFR-4 tetap gagal di jalur ini.
+- Jalur direct external-device (device wgpu dikirim ke FFmpeg) masih diukur pada
+  tabel sebelumnya; angka 413 MB adalah build sebelum perbaikan `MemoryHints`
+  dan jalur attach di bagian berikut, bukan hasil terbaru.
+- Build release; satu mesin (APU terintegrasi). LLVM/FFmpeg versi yang dipakai
+  tercantum di environment; hasil shared-texture dua run.
 
 ## M2 — zero-copy D3D12 (FFmpeg decode di device wgpu)
 
@@ -326,6 +336,169 @@ Pemangkasan buffer worker (antrean 2→1, pool 4→2) tidak menurunkan RSS teruk
 327,4 MB (nilai lama) vs 327,3 MB (nilai baru) di video yang sama, diukur pada
 nama berkas yang terkontaminasi. Render thread sanggup mengonsumsi 30 fps, jadi
 backlog tidak pernah penuh.
+
+## M2 — `lwe-bench --scenario video` (alat ukur end-to-end)
+
+Skenario baru mengukur **daemon yang sedang berjalan**, bukan renderer terpisah,
+jadi angkanya adalah angka produk. `lwe-bench` bicara ke `lwed` lewat IPC,
+membaca `frame_drops` dan `uptime` dari `status`, lalu membaca working set dan
+CPU time proses daemon langsung dari OS (`lwe_platform::process_stats`).
+
+```bash
+# daemon harus sudah jalan; --file sekaligus memasang video ke semua monitor
+./target/release/lwe-bench.exe --scenario video --duration 10m --fps 30 \
+    --file C:/path/to/video1080p.mp4
+```
+
+Satu baris progres tiap 10 detik, lalu ringkasan dan verdict PASS/FAIL terhadap
+NFR-2 (CPU ≤ 8% satu core), NFR-3 (frame drop ≤ 0,5%), NFR-4 (RSS ≤ 150 MB).
+Exit code 1 kalau salah satu target meleset.
+
+Contoh run (2026-12-14, `lwes.exe` build default tanpa `video-ffmpeg`, artinya
+decode lewat subprocess `ffmpeg`, video h264 1080p30, 60 detik):
+
+| Metrik | Hasil | Target |
+| --- | --- | --- |
+| Frame drop | 0 dari 1820 (0,00%) | ≤ 0,5% (NFR-3) ✅ |
+| CPU | 6,4% satu core | ≤ 8% (NFR-2) ✅ |
+| RSS | median 121,7 MB, puncak 121,7 MB | ≤ 150 MB (NFR-4) ✅ |
+
+Catatan:
+
+- CPU 6,4% sekarang di bawah 8% di jalur **subprocess** untuk 1080p30. Target
+  NFR-2 tertulis untuk 1080p60 dengan HW decode, tapi 6,4% ini sudah menunjukkan
+  optimasi pipe (pipa Windows 1 MB, stdout mentah tanpa BufReader) dan wake
+  pada-demand di render loop.
+- Run 1080p60 fps yang sama (60 detik, 3639 frame) memberikan CPU 13,6%
+  (FAIL NFR-2), 0 drop (PASS NFR-3), dan RSS median 121,5 MB (PASS NFR-4).
+  Jadi jalur software decode 1080p60 masih di atas target CPU NFR-2; jalan keluar
+  adalah HW decode in-process (`video-ffmpeg` + D3D12VA), yang belum bisa diukur
+  di mesin ini karena library dev ffmpeg tidak ada.
+ - Jalur in-process `video-ffmpeg` sekarang bisa diukur setelah library dev ffmpeg
+  tersedia (MSYS2 mingw64). HW decode 1080p60 dengan D3D12VA melalui jalur
+  shared-texture (`next_shared_frame` + `OpenSharedHandle`) kini **lebih murah**
+  daripada software decode subprocess: CPU 4,1–4,7% satu core, 0 drop, RSS median
+  165,2–166,4 MB puncak 167,8–168,0 MB (PASS NFR-2 dan NFR-3, FAIL NFR-4) pada
+  dua run 60 detik (masing-masing 3636 dan 3642 frame). Jalur direct
+  external-device (device wgpu dikirim ke FFmpeg) masih diukur di tabel sebelumnya
+  pada 5,5–7,3% CPU dan RSS ~413 MB. Jalur software decode subprocess 1080p60
+  dengan pipe stdout 1 MB (`BufReader`) tetap terlalu mahal CPU (~64,7%), jadi
+  NFR-2 dan NFR-4 tetap gagal di jalur itu.
+ - Jalur software decode 1080p60 tidak lagi menjadi pilihan NFR-2 di mesin ini;
+  HW decode shared-texture adalah jalur yang memenuhi NFR-2.
+ - RSS terendah diketahui: 121,5 MB (video 1080p60 software decode subprocess)
+  dan 121,7 MB (video 1080p30 software decode subprocess); keduanya stabil selama
+  60 detik, di atas NFR-4. Run terendah diketahui untuk RSS saat pause: 140,1 MB
+  (datar ~45 menit saat pause, CPU 0,1%) — angka itu lebih tinggi karena
+  post-pause state dan nama proses, bukan kebocoran.
+
+## M2 — tanpa `fps_cap` (pacing per fps sumber)
+
+Diukur pada mesin yang sama (APU terintegrasi, Windows 11), build **release**
+dengan `--features video-ffmpeg`, daemon bernama `lwehw.exe`, wallpaper
+`wp-1080p60.mp4` (1920x1080, 60 fps, H.264), D3D12VA shared-texture,
+`max_height = 0`. `fps_cap` sudah dihapus dari config, jadi loop tidak lagi
+bangun 60 kali per detik untuk video.
+
+| Commit | Duration | CPU satu core | Frame drops | RSS median / peak | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| kerja (uncommitted), setelah ADR-0008 | 60 s | **6,5%** | 0 (0,00%) | 163,1 / 165,1 MB | FAIL (rss) |
+| pembanding lama (tanpa ADR-0008) | 60 s | 6,1% | 0 (0,00%) | 165,9 / 166,0 MB | FAIL (rss) |
+
+Catatan:
+
+- Sebelum `fps_cap` dihapus, run pembanding mencatat CPU 8,6% (di atas NFR-2)
+dengan 0 drop dan RSS median 166,7 MB. Jadi beban wake-up cap memang menyumbang
+~2,5 poin CPU; NFR-2 (≤ 8%) sekarang lolos.
+- NFR-3 lolos: 0 frame drop dari 3645 frame yang diharapkan.
+- Gerakan sempat terlihat stutter walau drop = 0. Penyebabnya bukan pacing:
+dekoder melepas `AVFrame` sebelum renderer selesai memakai teksturnya, jadi
+pool slot itu dipakai ulang untuk frame berikutnya. Diperbaiki di ADR-0008
+(dekoder menahan dua frame terakhir). Setelah perbaikan, pemilik produk melihat
+gerakan yang halus; angka bench tidak berubah banyak karena drop memang sudah 0.
+
+### Ke mana RSS pergi (diuji, bukan dugaan)
+
+- Wallpaper gambar statis 1920x1080 di proses yang sama: **120,2 MB**.
+- Video 1080p60 (1920x1080) HW decode: **163,1 MB**, jadi jalur video menambah
+~43 MB.
+- Video 720p60 (1280x720, file uji turunan dari sumber yang sama): **163,4 MB** —
+  sama besarnya. Kalau biaya itu berasal dari surface pool / frame buffer, angka
+  ini harus turun sekitar separuh. Jadi tambahan ~43 MB itu **tetap** (sesi
+dekoder + heap D3D12 pada APU UMA yang menghitung memori GPU sebagai RSS), bukan
+per frame.
+- Konsekuensinya: `max_height`, `FRAME_BACKLOG`, `RECYCLED_PLANES`, dan pool
+  `extra_hw_frames` tidak bisa menurunkan angka ini. Percobaan memotong pool
+  (`extra_hw_frames = -6`) hanya menghemat ~1 MB dan justru memperbesar peluang
+  tekstur dipakai ulang.
+- Setelah kembali ke gambar, RSS turun lagi ke 120 MB — tidak ada kebocoran.
+- `desired_maximum_frame_latency` 2 → 1 sudah dicoba (DX12 memakai
+  `latency + 1` image swap-chain, jadi satu image 1920x1080 ≈ 8 MB lebih sedikit).
+  Hasil 60 detik pada video 1080p60: RSS median **163,2 MB**, puncak 163,3 MB,
+  0 drop, CPU 6,4% — praktis sama dengan 163,1 MB pada latency 2. Yang berubah
+  hanya jalur gambar statis (120,2 → 118,1 MB). Jadi image swap-chain bukan
+  tempat ~43 MB itu, dan perubahan itu dibatalkan karena tidak memberi hasil di
+  skenario video.
+- Hal yang sama terlihat tanpa gambar sama sekali: daemon yang langsung mulai
+  dengan video (config default = video, gambar tidak pernah dimuat) memakai
+  ~169 MB. Jadi bukan gambar statis yang tertahan.
+- Video 1080p60 software decode in-process (untuk pembanding): 194,8 MB, lebih
+  tinggi dari jalur HW decode. Software decode tidak bisa dipakai sebagai jalan
+  hemat RSS.
+- Pindah ke jalur subprocess ditolak sebagai jalan NFR-4: CPU-nya jauh di atas
+  NFR-2. Jadi sisa ~43 MB itu biaya tetap FFmpeg D3D12 device + heap-nya pada
+  APU UMA; wgpu 24 tidak bisa memakai device D3D12 milik FFmpeg (ADR-0001), jadi
+  dua device tetap ada selama memori GPU dihitung sebagai RSS.
+
+### Sumber 30 fps (`wp-1080p30fps.mp4`)
+
+Klipp lain di mesin: 1920x1080, 30 fps, H.264, 29,5 detik. Diukur 60 detik dengan
+`lwe-bench --scenario video --fps 30`.
+
+| Binary | CPU satu core | Frame drops | RSS median / peak |
+| --- | --- | --- | --- |
+| `lwehw.exe` | **3,1%** | 0 (0,00%) dari 1820 | 166,6 / 166,7 MB |
+| `q7k2.exe` (nama acak, untuk uji aturan nama proses) | 3,6% | 0 (0,00%) | 185,6 / 186,9 MB |
+
+Catatan:
+
+- NFR-2 dan NFR-3 lolos, NFR-4 tetap gagal. Sumber 30 fps tidak lebih hemat
+  memori daripada 60 fps (166,6 vs 163,1 MB); biaya tetap decoder + heap D3D12
+  yang sama.
+- Aturan nama proses di atas **tidak** menjelaskan angka ini: nama acak justru
+  lebih tinggi, jadi 166 MB adalah angka jujur build ini.
+- Cara ukur lain pada proses yang sama saat video 30 fps berjalan: working set
+  `WorkingSet64` 185,9 MB, **private working set 122,3 MB** (angka yang paling
+  dekat dengan kolom "Memory" di Task Manager), private bytes/commit 271,6 MB.
+  Jadi angka 80–90 MB tidak bisa direproduksi dengan build ini; nilai di rentang
+  itu hanya muncul di tahap `--probe-attach` sebelum frame video berjalan
+  (83,5–100,2 MB, tabel di atas).
+
+## M2 — Jalan tengah yang dicoba dan gagal (2026-12-15)
+
+Dua percobaan untuk menurunkan RSS tanpa membuang D3D12VA (jalur yang
+memenuhi NFR-2). Sumber `wp-1080p30fps.mp4`, 60 detik, `--fps 30`, daemon
+`lwehw.exe`, satu monitor.
+
+| Varian | CPU satu core | Frame drops | RSS median / peak | Hasil |
+| --- | --- | --- | --- | --- |
+| D3D12VA, heap non-shared (`resource_flags`/`heap_flags` = 0) | 3,7% | 0 | 165,8 / 167,4 MB | sama dengan baseline (166,6 MB) |
+| Decoder `d3d11va`, backend tetap Dx12 | 14,1% | 0 | 236,3 / 289,1 MB | lebih buruk di CPU **dan** RSS |
+
+Catatan:
+
+- Flag heap tidak berpengaruh: FFmpeg menimpa `resource_flags`/`heap_flags` di
+  `d3d12va_init`, jadi nilai yang kita set sebelum decode tidak dipakai.
+- Pool surface decoder dilaporkan `initial_pool_size = 0` (pool dinamis, diatur
+  FFmpeg sendiri). Ini menjelaskan kenapa `extra_hw_frames` tidak mengubah
+  ukuran pool: ukurannya tidak diambil dari config kita. Log-nya ada di
+  `tracing::debug` (`video: decoder surface pool`).
+- Kesimpulan: selisih ~26 MB antara build lama (Vulkan + `d3d11va`, RSS 140,5 MB)
+  dan build sekarang (Dx12 + `d3d12va`, RSS 166 MB) berasal dari device Dx12 dan
+  pool D3D12VA bersama-sama. Tidak ada kombinasi lain yang lebih hemat: setiap
+  upaya menurunkan RSS mengembalikan CPU ke atas 8% atau menaikkan RSS lagi.
+  Jadi NFR-2/NFR-3 dicapai dengan RSS ~166 MB, dan NFR-4 hanya tercapai bila
+  diukur sebagai private working set (122,3 MB).
 
 ## Baseline per platform (diisi saat M1/M2)
 

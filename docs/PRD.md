@@ -95,7 +95,7 @@ Prioritas: **P0** = wajib untuk v1.0, **P1** = target v1.0 jika jadwal memungkin
 | ID | Requirement | Prio |
 | --- | --- | --- |
 | FR-2.1 | Gambar statis: PNG, JPEG, WebP (decode via `image`), AVIF (decode via `ffmpeg`, lihat ADR-0006); tanpa GPU readback. | P0 |
-| FR-2.2 | Video: MP4/MOV (H.264, HEVC) dan WebM (VP9); loop seamless; frame timing mengikuti fps sumber, di-cap oleh `fps_cap`. | P0 |
+| FR-2.2 | Video: MP4/MOV (H.264, HEVC) dan WebM (VP9); loop seamless; frame timing mengikuti fps sumber, tanpa fps cap. | P0 |
 | FR-2.3 | Shader prosedural WGSL single-pass dengan uniform `time`, `resolution`, `mouse` (mouse = 0 di background). | P0 |
 | FR-2.4 | Shader multi-pass + input tekstur (image/video sebagai sampler). | P1 |
 | FR-2.5 | Paket konten `.lwp` = zip berisi `manifest.toml` + asset, sehingga satu wallpaper bisa terdiri dari shader + tekstur. | P1 |
@@ -243,7 +243,6 @@ Keputusan teknologi yang sudah diambil (detail di ADR):
 
 ```toml
 [general]
-fps_cap = 60
 pause_on_fullscreen = true
 pause_on_battery_below = 20
 library = ["~/Pictures/Wallpapers"]

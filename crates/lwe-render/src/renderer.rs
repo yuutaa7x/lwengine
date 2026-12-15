@@ -602,6 +602,10 @@ fn configure_surface(
             .copied()
             .unwrap_or(wgpu::CompositeAlphaMode::Auto),
         view_formats: Vec::new(),
+        // The backend allocates `latency + 1` swap-chain images. Lowering this
+        // to 1 was measured and saved no RSS while video played (163,2 vs
+        // 163,1 MB), so the extra image stays: it costs no CPU and keeps a
+        // present from blocking on a slow frame. See `docs/benchmarks.md`.
         desired_maximum_frame_latency: 2,
     })
 }

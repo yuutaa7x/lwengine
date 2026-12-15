@@ -334,7 +334,6 @@ Contoh:
 
 ```toml
 [general]
-fps_cap = 60
 pause_on_fullscreen = true
 pause_on_battery_below = 20
 library = ["~/Pictures/Wallpapers"]

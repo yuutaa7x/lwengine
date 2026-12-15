@@ -201,6 +201,14 @@ fn pace(next_due: &mut Instant, interval: Duration) {
 /// slot still keeps the render thread fed while the worker decodes the next one.
 const FRAME_BACKLOG: usize = 1;
 
+/// Kernel buffer for the frame pipe handed to `ffmpeg`.
+///
+/// One megabyte holds a third of a 1080p NV12 frame, so a frame crosses the
+/// pipe in ~3 reads instead of ~60 (NFR-2). Playback latency is unaffected:
+/// the pipe still holds less than one frame.
+#[allow(dead_code)]
+const FRAME_PIPE_BYTES: u32 = 1 << 20;
+
 /// Plane pairs the worker keeps for reuse, so steady playback allocates nothing.
 ///
 /// Two pairs cover the frame being decoded plus the one on its way back from the
@@ -234,7 +242,7 @@ impl VideoPlayback {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         let worker_monitor = monitor.clone();
-        let worker_device = device;
+        let _worker_device = device;
         let fps = if info.fps > 0.0 { info.fps } else { 30.0 };
         let interval = Duration::from_secs_f64(1.0 / fps);
         let worker = std::thread::Builder::new()
@@ -242,93 +250,151 @@ impl VideoPlayback {
             .spawn(move || {
                 let mut pool: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
                 let mut next_due = Instant::now();
-                #[cfg(all(windows, feature = "video-ffmpeg"))]
-                let mut shared_disabled = info.hwaccel != Some("d3d12va") || worker_device.is_none();
-                // Only the in-process decoder can decode on our GPU device.
-                let _ = worker_device;
+
                 while !worker_stop.load(Ordering::Relaxed) {
                     #[cfg(all(windows, feature = "video-ffmpeg"))]
-                    let opened = VideoDecoder::open(&path, &info, worker_device);
-                    #[cfg(not(all(windows, feature = "video-ffmpeg")))]
-                    let opened = VideoDecoder::open(&path, &info);
-                    let mut decoder = match opened {
-                        Ok(decoder) => decoder,
-                        Err(error) => {
-                            tracing::warn!(monitor = %worker_monitor, %error, "cannot start video decoder");
-                            return;
-                        }
-                    };
-                    loop {
-                        if worker_stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        while let Ok(buffers) = recycled.try_recv() {
-                            if pool.len() < RECYCLED_PLANES {
-                                pool.push(buffers);
-                            }
-                        }
-                        let (luma, chroma) = match pool.pop() {
-                            Some((luma, chroma)) => (Some(luma), Some(chroma)),
-                            None => (None, None),
-                        };
-                        // Try the zero-copy (shared texture) path first when a
-                        // hardware decoder is active; fall back to the CPU NV12
-                        // path otherwise. A failure on the shared path disables
-                        // it for the rest of this playback instead of stopping.
-                        let decoded = {
-                            #[cfg(all(windows, feature = "video-ffmpeg"))]
-                            {
-                                if info.hwaccel.is_some() && !shared_disabled {
-                                    match decoder.next_shared_frame() {
-                                        Ok(Some(shared)) => {
-                                            Some(Ok(DecodedVideoFrame::Shared(shared)))
-                                        }
-                                        Ok(None) => None,
-                                        Err(error) => {
-                                            tracing::warn!(
-                                                monitor = %worker_monitor,
-                                                %error,
-                                                "shared decode failed; falling back to CPU NV12"
-                                            );
-                                            shared_disabled = true;
-                                            continue;
-                                        }
-                                    }
-                                } else {
-                                    match decoder.next_frame_with(luma, chroma) {
-                                        Ok(Some(cpu)) => Some(Ok(DecodedVideoFrame::Cpu(cpu))),
-                                        Ok(None) => None,
-                                        Err(error) => Some(Err(error)),
-                                    }
+                    {
+                        let mut decode_info = info.clone();
+                        // Use the shared-texture path only when our D3D12 device is
+                        // available. Without it every HW frame is transferred to CPU,
+                        // which costs more than software decode on the measured machine.
+                        let mut shared_disabled = info.hwaccel != Some("d3d12va") || _worker_device.is_none();
+                        tracing::debug!(_worker_device = ?_worker_device, shared_disabled, "video worker start");
+
+                        let mut decoder_exhausted = false;
+                        'decode: loop {
+                            let opened = VideoDecoder::open(&path, &decode_info, _worker_device);
+                            let mut decoder = match opened {
+                                Ok(decoder) => decoder,
+                                Err(error) => {
+                                    tracing::warn!(monitor = %worker_monitor, %error, "cannot start video decoder");
+                                    return;
                                 }
-                            }
-                            #[cfg(not(all(windows, feature = "video-ffmpeg")))]
-                            {
-                                match decoder.next_frame_with(luma, chroma) {
-                                    Ok(Some(cpu)) => Some(Ok(DecodedVideoFrame::Cpu(cpu))),
-                                    Ok(None) => None,
-                                    Err(error) => Some(Err(error)),
-                                }
-                            }
-                        };
-                        match decoded {
-                            None => break,
-                            Some(Err(error)) => {
-                                tracing::warn!(monitor = %worker_monitor, %error, "video decode failed");
-                                return;
-                            }
-                            Some(Ok(frame)) => {
-                                // Pace to the source rate. Without this the pipe
-                                // drains as fast as the CPU allows, so `ffmpeg`
-                                // decodes ahead of playback and only wastes power.
-                                pace(&mut next_due, interval);
+                            };
+                            loop {
                                 if worker_stop.load(Ordering::Relaxed) {
                                     return;
                                 }
-                                // A full channel blocks the worker, so a slow
-                                // render thread also slows decoding down.
-                                if sender.send(frame).is_err() {
+                                while let Ok(buffers) = recycled.try_recv() {
+                                    if pool.len() < RECYCLED_PLANES {
+                                        pool.push(buffers);
+                                    }
+                                }
+                                let (luma, chroma) = match pool.pop() {
+                                    Some((luma, chroma)) => (Some(luma), Some(chroma)),
+                                    None => (None, None),
+                                };
+                                tracing::debug!(monitor = %worker_monitor, shared_disabled, hwaccel = ?info.hwaccel, "decode iteration");
+                                let decoded = {
+                                    if info.hwaccel.is_some() && !shared_disabled {
+                                        match decoder.next_shared_frame() {
+                                            Ok(Some(shared)) => {
+                                                tracing::debug!(monitor = %worker_monitor, "shared frame ok");
+                                                Some(Ok(DecodedVideoFrame::Shared(shared)))
+                                            }
+                                            Ok(None) => {
+                                                tracing::debug!(monitor = %worker_monitor, "shared frame none");
+                                                None
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(
+                                                    monitor = %worker_monitor,
+                                                    %error,
+                                                    "shared decode failed; falling back to CPU NV12"
+                                                );
+                                                shared_disabled = true;
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        tracing::debug!(monitor = %worker_monitor, "using cpu frame path");
+                                        match decoder.next_frame_with(luma, chroma) {
+                                            Ok(Some(cpu)) => Some(Ok(DecodedVideoFrame::Cpu(cpu))),
+                                            Ok(None) => {
+                                                decoder_exhausted = true;
+                                                None
+                                            }
+                                            Err(error) => Some(Err(error)),
+                                        }
+                                    }
+                                };
+                                match decoded {
+                                    None => break,
+                                    Some(Err(error)) => {
+                                        tracing::warn!(monitor = %worker_monitor, %error, "video decode failed");
+                                        return;
+                                    }
+                                    Some(Ok(frame)) => {
+                                        pace(&mut next_due, interval);
+                                        if worker_stop.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        if sender.send(frame).is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            // After a decode loop, if shared path was disabled due to
+                            // failure and decoder is not exhausted, restart with software
+                            // decode (hwaccel off) to avoid the expensive CPU transfer path.
+                            if shared_disabled && info.hwaccel.is_some() && !decoder_exhausted {
+                                tracing::info!(monitor = %worker_monitor, "restarting decoder in software mode after shared failure");
+                                decode_info.hwaccel = None;
+                                shared_disabled = false;
+                                continue 'decode;
+                            } else if shared_disabled && info.hwaccel.is_some() && decoder_exhausted {
+                                tracing::info!(monitor = %worker_monitor, "shared failed and decoder exhausted; not restarting");
+                            }
+                            break 'decode;
+                        }
+                    }
+                    #[cfg(not(all(windows, feature = "video-ffmpeg")))]
+                    {
+                        let opened = VideoDecoder::open_with(
+                            &path,
+                            &info,
+                            lwe_platform::piped_child_stdout(FRAME_PIPE_BYTES),
+                        );
+                        let mut decoder = match opened {
+                            Ok(decoder) => decoder,
+                            Err(error) => {
+                                tracing::warn!(monitor = %worker_monitor, %error, "cannot start video decoder");
+                                return;
+                            }
+                        };
+                        loop {
+                            if worker_stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            while let Ok(buffers) = recycled.try_recv() {
+                                if pool.len() < RECYCLED_PLANES {
+                                    pool.push(buffers);
+                                }
+                            }
+                            let (luma, chroma) = match pool.pop() {
+                                Some((luma, chroma)) => (Some(luma), Some(chroma)),
+                                None => (None, None),
+                            };
+                            let decoded = match decoder.next_frame_with(luma, chroma) {
+                                Ok(Some(cpu)) => Some(Ok(DecodedVideoFrame::Cpu(cpu))),
+                                Ok(None) => None,
+                                Err(error) => Some(Err(error)),
+                            };
+                            match decoded {
+                                None => break,
+                                Some(Err(error)) => {
+                                    tracing::warn!(monitor = %worker_monitor, %error, "video decode failed");
                                     return;
+                                }
+                                Some(Ok(frame)) => {
+                                    pace(&mut next_due, interval);
+                                    if worker_stop.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if sender.send(frame).is_err() {
+                                        return;
+                                    }
                                 }
                             }
                         }
@@ -423,10 +489,9 @@ pub fn run(
         last_attach_check: Instant::now(),
         attach_retry_at: Instant::now(),
         attach_backoff: ATTACH_BACKOFF_MIN,
-        frame_budget: Duration::from_millis(16),
+        monitor_count: 0,
     };
 
-    state.frame_budget = frame_budget(&state.config);
     state.attach_pending();
     state.publish();
     state.reload_assignments();
@@ -449,8 +514,12 @@ pub fn run(
             state.retry_attach();
             state.last_attach_check = Instant::now();
         }
-        state.tick_videos();
+        // A paused daemon must not upload frames either: nothing presents them,
+        // so the GPU queue would keep the staging copies of every upload alive
+        // and memory would grow without bound. Skipping `tick_videos` also
+        // blocks the decode worker on the full channel, which stops decoding.
         if !state.paused {
+            state.tick_videos();
             state.renderer.render_all();
         }
         state.hot_reload();
@@ -459,21 +528,27 @@ pub fn run(
             state.publish();
         }
 
-        state.next_frame += state.frame_budget;
+        state.next_frame += ANIMATION_FRAME_BUDGET;
         let now = Instant::now();
-        // Wake at the earlier of the fps cap, the next video frame, or a
-        // 100 ms event-poll deadline. This avoids spinning at fps_cap when a
-        // video only needs 30 fps, and keeps shell-restart detection within
-        // ~100 ms.
-        let mut wake = state.next_frame;
-        for playback in state.videos.values() {
-            if playback.next_due < wake {
-                wake = playback.next_due;
-            }
-        }
+        // Wake at the earlier of the next shader frame, the next video frame,
+        // or a 100 ms event-poll deadline. Only a shader needs a fixed rate;
+        // video and still images would otherwise wake the loop 60 times a
+        // second for nothing, which costs measurable CPU (NFR-2).
         let event_cap = now + Duration::from_millis(100);
-        if event_cap < wake {
-            wake = event_cap;
+        let mut wake = if state.renderer.has_animation() {
+            state.next_frame.min(event_cap)
+        } else {
+            event_cap
+        };
+        // While paused no video frame is due: a stale `next_due` would make the
+        // loop spin forever, so only the animation budget and the event
+        // deadline apply.
+        if !state.paused {
+            for playback in state.videos.values() {
+                if playback.next_due < wake {
+                    wake = playback.next_due;
+                }
+            }
         }
         if wake > now {
             std::thread::sleep(wake - now);
@@ -499,10 +574,10 @@ const ATTACH_BACKOFF_MAX: Duration = Duration::from_secs(2);
 /// Name of the still image handed to the OS desktop wallpaper.
 const WALLPAPER_FILE: &str = "wallpaper.png";
 
-fn frame_budget(config: &Config) -> Duration {
-    let fps = config.general.fps_cap.clamp(1, 240);
-    Duration::from_secs_f64(1.0 / f64::from(fps))
-}
+/// Frame budget for shader wallpapers. There is no fps cap in the config, so
+/// animated shaders run at a fixed 60 Hz and video paces itself by its own
+/// presentation timestamps.
+const ANIMATION_FRAME_BUDGET: Duration = Duration::from_millis(16);
 
 struct State {
     backend: Box<dyn DisplayBackend>,
@@ -530,8 +605,10 @@ struct State {
     last_attach_check: Instant,
     /// When the next attach attempt may run after a failure.
     attach_retry_at: Instant,
+    /// Number of monitors seen by the last enumeration. Used to skip the
+    /// periodic monitor walk when every monitor already has a surface.
+    monitor_count: usize,
     attach_backoff: Duration,
-    frame_budget: Duration,
 }
 
 struct Cached {
@@ -544,9 +621,6 @@ impl State {
     fn handle(&mut self, command: Command) {
         match command {
             Command::Config(config) => {
-                if config.general.fps_cap != self.config.general.fps_cap {
-                    self.frame_budget = frame_budget(&config);
-                }
                 self.config = *config;
                 self.reload_assignments();
             }
@@ -763,6 +837,11 @@ impl State {
         if Instant::now() < self.attach_retry_at {
             return;
         }
+        // The common case is "everything is attached": do not walk the
+        // monitor list four times a second for nothing.
+        if self.attached.len() >= self.monitor_count {
+            return;
+        }
         let missing = match self.backend.monitors() {
             Ok(monitors) => monitors
                 .iter()
@@ -953,6 +1032,9 @@ impl State {
                     continue;
                 }
                 match frame {
+                    // The CPU path is used on every backend, and on Windows it is
+                    // also the software fallback when shared-texture decode fails
+                    // mid-file, so it must never be compiled out.
                     DecodedVideoFrame::Cpu(cpu) => {
                         let VideoFrame {
                             width,
@@ -1027,8 +1109,9 @@ impl State {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
         let monitors = self.backend.monitors().unwrap_or_default();
+        self.monitor_count = monitors.len();
         let assignments = monitors
             .iter()
             .filter(|monitor| assignment::resolve(&self.config, &monitor.id).is_some())

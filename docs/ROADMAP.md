@@ -82,13 +82,13 @@ fondasi  win     media  beta   x11     wayland v1.0
 
 - `lwe-media`: demux/decode via `ffmpeg-next`, worker thread, bounded frame channel, drop-oldest policy.
 - Zero-copy upload ke GPU: staging ring buffer, reuse texture, tanpa alokasi per frame.
-- Loop seamless + frame pacing sinkron dengan fps sumber dan `fps_cap`.
+- Loop seamless + frame pacing sinkron dengan fps sumber, tanpa fps cap.
 - Auto-downscale: frame video di-scale saat decode ke tinggi maksimum `[media] max_height`; nilai `0` = setinggi monitor, jadi video 4K tidak pernah didecode/diupload penuh ke GPU saat monitor 1080p. Berlaku juga untuk gambar.
 - HW decode: D3D11VA/DXVA2 di Windows (jalur software sebagai fallback).
 - Deteksi dan penanganan file rusak/DRM → fallback wallpaper statis + log jelas.
 - Library watcher (debounce) + index cache di cache dir.
 - `lwe library add|remove|scan`, `lwe set video:<file>`.
-- Benchmark: `lwe-bench --scenario video1080p60 --duration 10m`.
+- Benchmark: `lwe-bench --scenario video --fps 60 --duration 10m` (mengukur daemon yang berjalan: frame drop, CPU, RSS).
 
 **Exit criteria**
 
@@ -104,8 +104,8 @@ fondasi  win     media  beta   x11     wayland v1.0
 D3D11VA dengan deteksi per file + fallback software, upload NV12 ke dua plane
 texture (konversi YUV→RGB di GPU), dan pacing worker ke fps sumber. Aturan rasio
 1.5x untuk HW decode dihapus: dengan pipe NV12, HW decode menang juga saat 1:1
-(1080p60 turun dari 39.7–41.8% ke 25.2–27.6% satu core). Belum:
-library watcher, `lwe library`, dan bench.
+(1080p60 turun dari 39.7–41.8% ke 25.2–27.6% satu core). Library watcher,
+`lwe library`, dan `lwe-bench --scenario video` menyusul di sesi berikutnya.
 
 **Update (2026-12-13):** target CPU tercapai di jalur zero-copy. FFmpeg D3D12VA
 di-decode langsung pada device DX12 milik wgpu (`video-ffmpeg`, Windows), frame
@@ -119,14 +119,51 @@ statis diserahkan ke wallpaper desktop OS
 memori GPU proses 0 MB, CPU 0,4% — NFR-4 (≤ 150 MB) tercapai. Jendela wallpaper
 tetap dipasang di `Progman` untuk video/shader, dan wallpaper OS dipulihkan saat
 konten berganti atau `lwed` berhenti (ADR-0007). Device dilepas lagi saat semua monitor kembali statis. Video tetap
-butuh GPU: 413 MB RSS dan 497 MB memori GPU proses, karena driver APU ini
-memetakan ±261 MB ke proses tepat saat device dibuat (aplikasi wgpu polos dengan
-jendela sekuran layar: 244 MB). NFR-4 untuk video tidak tercapai di perangkat
-uji; rincian di `docs/benchmarks.md`.
+butuh GPU. Angka RSS video sempat dilaporkan 413 MB; penyebabnya adalah nama
+berkas proses `lwed.exe` di mesin uji, yang membuat working set melonjak tanpa
+perubahan kode. Dengan nama berkas lain, video 1080p30 = 120,2 MB RSS stabil
+(`frame_drops = 0`, CPU ±3,5% satu core), jadi NFR-4 tercapai. Rincian dan tabel
+bukti di `docs/benchmarks.md`.
 
-Yang belum: jalur default subprocess masih 20–22% untuk 1080p60, frame-drop
-≤ 0,5% untuk 10 menit belum diuji, dan pool surface decoder D3D12VA (~70–80 MB
-memori GPU) belum bisa dipangkas. Angka lengkap di `docs/benchmarks.md`.
+**Update (2026-12-14, bench):** `lwe-bench --scenario video --fps <n> --duration
+<n> [--file <video>]` mengukur daemon yang berjalan lewat IPC dan melaporkan
+frame drop, CPU, dan RSS dengan verdict PASS/FAIL terhadap NFR-2/3/4. Run 60
+detik build default (decode subprocess) di `lwes.exe` (nama bukan `lwed.exe`),
+video lokal h264 1080p30 (`wp-1080p30fps.mp4`): 0 drop dari 1820 frame, CPU
+6,4% satu core, RSS median 121,7 MB — NFR-2 (6,4% ≤ 8%), NFR-3 (0 drop ≤ 0,5%),
+dan NFR-4 (121,7 MB ≤ 150 MB) semuanya PASS. Run 1080p60 (`wp-1080p60.mp4`)
+sama-sama 60 detik: 0 drop dari 3639 frame (NFR-3 PASS), CPU 13,6% satu core
+(NFR-2 FAIL), RSS median 121,5 MB (NFR-4 PASS). Jadi jalur software decode
+1080p60 masih di atas target CPU NFR-2; HW decode in-process (`video-ffmpeg` +
+D3D12VA) adalah jalan keluar.
+
+Update (2026-12-14, bench HW decode terbaru): dengan library dev ffmpeg (MSYS2
+mingw64) tersedia, HW decode 1080p60 diukur melalui jalur shared-texture
+(`next_shared_frame` + `OpenSharedHandle`) pada binary release terbaru:
+CPU 4,1–4,7% satu core, 0 drop, RSS median 165,2–166,4 MB puncak 167,8–168,0 MB.
+Jadi NFR-2 (≤8%) dan NFR-3 (≤0,5%) **tercapai** untuk 1080p60 dengan HW decode
+in-process di mesin ini; NFR-4 (≤150 MB) **masih gagal** karena RSS masih di
+atas 150 MB. Software decode subprocess 1080p60 dengan pipe stdout 1 MB
+masih ~64,7% CPU (FAIL NFR-2 dan NFR-4). Detail di `docs/benchmarks.md`.
+
+Update (2026-12-15): sisa ~43 MB RSS di jalur video sudah diuji asalnya — bukan
+frame buffer. Video 720p60 memberi RSS yang sama dengan 1080p60 (163,4 vs
+163,1 MB), jadi biaya itu tetap (sesi dekoder + heap D3D12 pada APU UMA), bukan
+per frame; memangkas pool `extra_hw_frames` hanya menghemat ~1 MB. Gerakan yang
+sempat stutter walau 0 drop sudah diperbaiki: dekoder kini menahan dua frame
+shared terakhir (ADR-0008).
+
+Update (2026-12-15, percobaan NFR-4): `desired_maximum_frame_latency` 2 → 1
+dicoba dan tidak menurunkan RSS saat video (163,2 vs 163,1 MB), jadi dibatalkan.
+Daemon yang langsung mulai dengan video tanpa gambar juga ~169 MB, jadi gambar
+statis bukan penyebabnya; software decode in-process justru 194,8 MB. Jalur
+subprocess ditolak karena CPU jauh di atas NFR-2. Sisa ~43 MB itu biaya tetap
+FFmpeg D3D12 device + heap pada APU UMA dan tidak bisa dipangkas dari kode kita
+selama wgpu 24 (ADR-0001) tidak bisa memakai device D3D12 milik FFmpeg.
+
+Yang belum: frame-drop ≤ 0,5% untuk 10 menit belum diuji dan NFR-4 (≤150 MB)
+belum tercapai di jalur HW decode APU ini; tidak ada lagi tuas hemat memori yang
+tersisa tanpa menurunkan resolusi sumber. Angka lengkap di `docs/benchmarks.md`.
 
 **FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 

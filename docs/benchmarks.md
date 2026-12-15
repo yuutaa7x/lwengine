@@ -565,10 +565,10 @@ kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
 | --- | --- | --- | --- | --- |
 | NFR-1 | CPU idle wallpaper statis 1080p | ≤ 2% dari 1 core | ✅ terukur & lolos | Median 0,08% dari satu core (0,03 / 0,08 / 0,13% pada 3×60 s, `lwe-bench --scenario idle`), private WS 8,5 MB. Metode dan angka per run di bagian "NFR-1: CPU idle" di atas. |
 | NFR-2 | CPU video 1080p60 dengan HW decode | ≤ 8% dari 1 core | ✅ terukur & lolos | 1080p60 H.264, D3D12VA shared-texture: 7,1% satu core selama 60 detik, 0 drop (`lwe-bench --scenario video --fps 60`). |
-| NFR-3 | GPU time per frame 1080p | ≤ 4 ms (video), ≤ 2 ms (shader sederhana) | ❌ belum ada angka GPU time | `lwe-bench` baru mengukur frame drop dan CPU, bukan waktu GPU. Butuh timestamp GPU (DX12 timestamp query atau fence) yang belum ada di alat ukur. |
+| NFR-3 | GPU time per frame 1080p | ≤ 4 ms (video), ≤ 2 ms (shader sederhana) | ✅ terukur & lolos | `lwe-bench --scenario gpu`: video 1080p60 (`wp-1080p60.mp4`) median **0,78 ms** (worst **1,80 ms**, batas 4,00 ms); shader sederhana (`plasma.wgsl`) median **0,99 ms** (worst **1,74 ms**, batas 2,00 ms). |
 | NFR-4 | Private working set daemon 1 monitor | ≤ 150 MB | ✅ terukur & lolos | Video 1080p30 114,6 MB median / 115,3 MB puncak; 1080p60 113,0 / 113,4 MB; shader 97,2 MB; idle 7,4 MB. Definisi berubah dari RSS ke private working set (PRD §6). |
 | NFR-4b | Resident working set daemon 1 monitor (informasi) | ≤ 200 MB | ✅ terukur | Video 165,1–165,8 MB, shader 131,0 MB, idle 20,1 MB. |
-| NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) | ❌ belum diukur | Belum ada penanda waktu dari spawn `lwed` sampai frame pertama tampil. |
+| NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) | ✅ terukur & lolos | Release `lwed` dengan wallpaper statis (`still.png`): **~265,5 ms** dari `starting lwed` sampai `desktop wallpaper set` (setelah menghapus `lwe_platform::detect()` ganda di `main.rs`, fast PNG encode, dan menunda stale restore ke shutdown). |
 | NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg; ≤ 45 MB dengan | ❌ belum ada installer | Installer Windows masuk M4, `.deb`/AppImage M5; belum ada artefak untuk diukur. |
 | NFR-7 | Crash-free session | ≥ 99.5% | ❌ belum ada data | Butuh data pengguna atau soak test terstruktur (soak test 8 jam ada di M4). |
 | NFR-8 | Privilege | Tidak butuh admin/root; tidak memasang service sistem | ✅ desain | Tidak ada jalur yang meminta elevasi atau memasang service. Properti desain, bukan benchmark. |
@@ -580,10 +580,10 @@ kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
 
 ### Ringkasan singkat
 
-- Terukur dan lolos: **NFR-1, NFR-2, NFR-4, NFR-4b**.
+- Terukur dan lolos: **NFR-1, NFR-2, NFR-3, NFR-4, NFR-4b, NFR-5**.
 - Ada tes atau desain, bukan benchmark: NFR-8, NFR-9, NFR-10, NFR-11, NFR-12.
-- Belum diukur: NFR-5 (start sampai frame pertama), NFR-13 (target silang).
-- Belum ada data atau artefak: NFR-3 (GPU time per frame), NFR-6 (installer), NFR-7 (crash-free).
+- Belum diukur: NFR-13 (target silang).
+- Belum ada data atau artefak: NFR-6 (installer), NFR-7 (crash-free).
 
 ## Aturan pengukuran
 

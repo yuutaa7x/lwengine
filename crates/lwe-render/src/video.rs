@@ -8,6 +8,7 @@ use lwe_core::config::Fit;
 
 use crate::RenderError;
 use crate::fit::fit_transform;
+use crate::timer::FrameTimer;
 
 /// Number of floats in the shader uniform.
 const PARAMS_FLOATS: usize = 24;
@@ -476,10 +477,20 @@ impl YuvWallpaper {
         queue.write_buffer(&self.params, 0, bytemuck::cast_slice(&values));
     }
 
-    pub fn draw(&self, device: &wgpu::Device, queue: &wgpu::Queue, view: &wgpu::TextureView) {
+    pub fn draw(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        view: &wgpu::TextureView,
+        mut timer: Option<&mut FrameTimer>,
+    ) {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("video.encoder"),
         });
+        let measured = timer
+            .as_mut()
+            .map(|timer| timer.begin(&mut encoder))
+            .unwrap_or(false);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("video.pass"),
@@ -499,7 +510,15 @@ impl YuvWallpaper {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..6, 0..1);
         }
+        if measured {
+            if let Some(timer) = timer.as_mut() {
+                timer.end(&mut encoder);
+            }
+        }
         queue.submit(Some(encoder.finish()));
+        if let Some(timer) = timer.as_mut() {
+            timer.after_submit(device);
+        }
     }
 }
 

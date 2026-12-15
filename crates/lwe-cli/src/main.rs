@@ -321,6 +321,9 @@ fn print_payload(payload: &Payload, json: bool) {
             assignments,
             attached,
             frame_drops,
+            gpu_frame_ms,
+            gpu_frame_max_ms,
+            startup_ms,
         } => {
             println!("lwed {version} (protocol {protocol})");
             println!("backend:    {backend}");
@@ -328,6 +331,17 @@ fn print_payload(payload: &Payload, json: bool) {
             println!("monitors:   {monitors}");
             println!("wallpapers: {assignments} assigned, {attached} rendering");
             println!("frame drops:{frame_drops}");
+            match gpu_frame_ms {
+                Some(ms) => {
+                    let worst = gpu_frame_max_ms.unwrap_or(*ms);
+                    println!("gpu frame:  {ms:.2} ms average, {worst:.2} ms worst");
+                }
+                None => println!("gpu frame:  unavailable (no GPU content or no timestamps)"),
+            }
+            match startup_ms {
+                Some(ms) => println!("startup:    {ms:.0} ms to first frame"),
+                None => println!("startup:    no wallpaper shown yet"),
+            }
             println!("paused:     {paused}");
             println!("config:     {config_path}");
         }

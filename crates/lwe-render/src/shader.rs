@@ -13,6 +13,7 @@ use lwe_core::config::Fit;
 
 use crate::RenderError;
 use crate::fit_transform;
+use crate::timer::FrameTimer;
 
 /// Shader compiled into the binary, selectable as `shader:plasma`.
 pub const BUILTIN_PLASMA: &str = include_str!("plasma.wgsl");
@@ -132,6 +133,7 @@ impl ShaderWallpaper {
         view: &wgpu::TextureView,
         time: f32,
         size: (u32, u32),
+        mut timer: Option<&mut FrameTimer>,
     ) {
         let globals = [time, size.0 as f32, size.1 as f32, 0.0];
         queue.write_buffer(&self.globals, 0, bytemuck::cast_slice(&globals));
@@ -139,6 +141,10 @@ impl ShaderWallpaper {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("shader.encoder"),
         });
+        let measured = timer
+            .as_mut()
+            .map(|timer| timer.begin(&mut encoder))
+            .unwrap_or(false);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shader.pass"),
@@ -158,7 +164,15 @@ impl ShaderWallpaper {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        if measured {
+            if let Some(timer) = timer.as_mut() {
+                timer.end(&mut encoder);
+            }
+        }
         queue.submit(Some(encoder.finish()));
+        if let Some(timer) = timer.as_mut() {
+            timer.after_submit(device);
+        }
     }
 }
 

@@ -33,12 +33,32 @@ pub fn load_image(path: &Path) -> Result<Frame, MediaError> {
 ///
 /// Used for still wallpapers that are handed to the OS desktop instead of the
 /// GPU: Windows and most desktop shells accept a PNG path directly.
+///
+/// The file is a hand-off to the compositor, not an archive: it is read once,
+/// right away, and rewritten on the next apply. It is therefore encoded with
+/// the fast compressor and a cheap row filter; spending 200 ms on a smaller
+/// file would be paid by every start (NFR-5).
 pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), MediaError> {
-    let image = ::image::RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| MediaError::Decode(format!("buffer does not match {width}x{height}")))?;
-    image
-        .save_with_format(path, ::image::ImageFormat::Png)
-        .map_err(|error| MediaError::Decode(format!("writing {}: {error}", path.display())))
+    use ::image::ImageEncoder as _;
+    use ::image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if expected != Some(rgba.len()) {
+        return Err(MediaError::Decode(format!(
+            "buffer does not match {width}x{height}"
+        )));
+    }
+    let file = std::fs::File::create(path)
+        .map_err(|error| MediaError::Decode(format!("creating {}: {error}", path.display())))?;
+    PngEncoder::new_with_quality(
+        std::io::BufWriter::new(file),
+        CompressionType::Fast,
+        FilterType::Sub,
+    )
+    .write_image(rgba, width, height, ::image::ExtendedColorType::Rgba8)
+    .map_err(|error| MediaError::Decode(format!("writing {}: {error}", path.display())))
 }
 
 /// Decode an image, downscaling so its height never exceeds `max_height`

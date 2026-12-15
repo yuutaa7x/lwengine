@@ -13,6 +13,7 @@ use lwe_core::native::NativeWindow;
 
 use crate::gpu::Gpu;
 use crate::shader::{ImageWallpaper, ShaderWallpaper};
+use crate::timer::FrameTimer;
 use crate::video::{Nv12Planes, YuvWallpaper};
 use crate::{RenderError, preferred_format};
 
@@ -52,27 +53,39 @@ pub struct Renderer {
     gpu: Gpu,
     targets: BTreeMap<u64, Target>,
     started: Instant,
+    /// GPU frame timing (NFR-3); `None` when the device cannot timestamp.
+    timer: Option<FrameTimer>,
+    /// Frames presented so far, used to timestamp the first one (NFR-5).
+    presented: u64,
 }
 
 impl Renderer {
     /// Create a renderer and attach every `(surface handle, window)` pair.
     ///
-    /// With no windows the GPU is still initialized so the daemon can report
-    /// adapter information and switch to a real backend later.
+    /// With no windows nothing GPU-side exists yet: the instance is created on
+    /// the first [`Self::attach`]. Creating it eagerly costs ~75 ms on DX12 and
+    /// a still-wallpaper start never needs it (NFR-5).
     pub fn new(windows: &[(u64, Arc<dyn NativeWindow>)]) -> Result<Self, RenderError> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
-            ..Default::default()
-        });
-
+        let mut instance = None;
         let mut surfaces = Vec::new();
-        for (key, window) in windows {
-            match instance.create_surface(Arc::clone(window)) {
-                Ok(surface) => surfaces.push((*key, Arc::clone(window), surface)),
-                Err(error) => {
-                    tracing::warn!(key, %error, "failed to create a GPU surface; skipping monitor");
+        if !windows.is_empty() {
+            let created = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::PRIMARY,
+                ..Default::default()
+            });
+            for (key, window) in windows {
+                match created.create_surface(Arc::clone(window)) {
+                    Ok(surface) => surfaces.push((*key, Arc::clone(window), surface)),
+                    Err(error) => {
+                        tracing::warn!(
+                            key,
+                            %error,
+                            "failed to create a GPU surface; skipping monitor"
+                        );
+                    }
                 }
             }
+            instance = Some(created);
         }
 
         // Defer adapter/device creation until a surface exists, so a daemon
@@ -84,6 +97,13 @@ impl Renderer {
             // is painted by the platform backend and never needs a device.
             Gpu::new()?
         } else {
+            // `surfaces` is only non-empty when the instance was created above.
+            let instance = instance.unwrap_or_else(|| {
+                wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::PRIMARY,
+                    ..Default::default()
+                })
+            });
             let compatible = surfaces.first().map(|(_, _, surface)| surface);
             let adapter =
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -94,14 +114,7 @@ impl Renderer {
                 .ok_or_else(|| {
                     RenderError::NoAdapter("no adapter can drive the requested surface".to_owned())
                 })?;
-            let features = if adapter
-                .features()
-                .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
-            {
-                wgpu::Features::TEXTURE_FORMAT_NV12
-            } else {
-                wgpu::Features::empty()
-            };
+            let features = crate::gpu::requested_features(&adapter);
             let (device, queue) = pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("lwengine"),
@@ -149,10 +162,16 @@ impl Renderer {
             "GPU renderer ready"
         );
 
+        let timer = gpu
+            .has_device()
+            .then(|| FrameTimer::new(gpu.device(), gpu.queue()))
+            .flatten();
         Ok(Self {
             gpu,
             targets,
             started: Instant::now(),
+            timer,
+            presented: 0,
         })
     }
 
@@ -174,6 +193,8 @@ impl Renderer {
         // the current adapter cannot present to the new surface.
         if self.gpu.ensure_device(&surface)? {
             reset_targets(&self.gpu, &mut self.targets);
+            // The device (and with it the timestamp query set) was replaced.
+            self.timer = FrameTimer::new(self.gpu.device(), self.gpu.queue());
         }
 
         let config = configure_surface(self.gpu.adapter(), &surface, window.size())?;
@@ -214,6 +235,7 @@ impl Renderer {
         }
         let had_device = self.gpu.has_device();
         self.targets.clear();
+        self.timer = None;
         self.gpu.release_device();
         if had_device {
             tracing::info!("released the GPU device; no content needs it");
@@ -223,6 +245,16 @@ impl Renderer {
 
     pub fn has_target(&self, key: u64) -> bool {
         self.targets.contains_key(&key)
+    }
+
+    /// True when the target exists and has content to draw.
+    ///
+    /// Differs from [`Self::has_target`] after [`Self::clear`], which keeps the
+    /// surface but drops its content.
+    pub fn has_content(&self, key: u64) -> bool {
+        self.targets
+            .get(&key)
+            .is_some_and(|target| target.content.is_some())
     }
 
     pub fn target_size(&self, key: u64) -> Option<(u32, u32)> {
@@ -252,6 +284,26 @@ impl Renderer {
         self.targets
             .values()
             .any(|target| target.content.as_ref().is_some_and(Content::is_animated))
+    }
+
+    /// Averaged GPU time per presented frame, in milliseconds (NFR-3).
+    ///
+    /// `None` until the first measurement lands, and on devices without
+    /// timestamp support. A still image never reaches this path: it is painted
+    /// by the platform backend and only falls back to the GPU where the OS has
+    /// no wallpaper API.
+    pub fn gpu_frame_ms(&self) -> Option<f32> {
+        self.timer.as_ref().and_then(FrameTimer::average_ms)
+    }
+
+    /// Slowest presented frame, in milliseconds (NFR-3).
+    pub fn gpu_frame_worst_ms(&self) -> Option<f32> {
+        self.timer.as_ref().and_then(FrameTimer::worst_ms)
+    }
+
+    /// Frames presented since the renderer was created (NFR-5).
+    pub fn presented_frames(&self) -> u64 {
+        self.presented
     }
 
     /// Upload an image and make it the content of `key`.
@@ -495,12 +547,15 @@ impl Renderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let size = (target.config.width, target.config.height);
+        // Take the timer out so `draw` can borrow it mutably while the target is
+        // borrowed; it goes back right after the present.
+        let mut timer = self.timer.take();
         match content {
             Content::Image(image) => {
                 image.draw(self.gpu.device(), self.gpu.queue(), &view);
             }
             Content::Video(video) => {
-                video.draw(self.gpu.device(), self.gpu.queue(), &view);
+                video.draw(self.gpu.device(), self.gpu.queue(), &view, timer.as_mut());
             }
             Content::Shader(shader) => {
                 shader.draw(
@@ -509,10 +564,13 @@ impl Renderer {
                     &view,
                     self.started.elapsed().as_secs_f32(),
                     size,
+                    timer.as_mut(),
                 );
             }
         }
         output.present();
+        self.presented += 1;
+        self.timer = timer;
         Ok(())
     }
 

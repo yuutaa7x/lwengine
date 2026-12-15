@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -98,16 +98,58 @@ pub struct Snapshot {
     /// Number of decoded video frames dropped because a newer frame arrived
     /// before the previous one was presented (drop-oldest backlog).
     pub frame_drops: u64,
+    /// Averaged GPU time per presented frame in milliseconds (NFR-3). `None`
+    /// until the first sample lands and on devices without timestamp queries.
+    pub gpu_frame_ms: Option<f32>,
+    /// Slowest presented frame in milliseconds (NFR-3).
+    pub gpu_frame_max_ms: Option<f32>,
+    /// Process start to the first wallpaper on screen, in milliseconds (NFR-5).
+    pub startup_ms: Option<f32>,
     /// Set when the render thread could not start.
     pub renderer_error: Option<String>,
 }
 
+/// Wakes the render thread when a wallpaper load finishes.
+///
+/// The render loop sleeps until its next deadline — up to 100 ms when nothing
+/// animates. Without this signal a finished load would wait for that deadline
+/// before it is applied, which shows up directly as start-to-first-frame
+/// latency (NFR-5). A condvar is used instead of polling more often so an idle
+/// daemon keeps its long sleeps (NFR-1).
+#[derive(Clone, Default)]
+pub struct Waker {
+    signal: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Waker {
+    /// Mark a wake as pending and wake a sleeping render thread.
+    fn wake(&self) {
+        let (lock, condvar) = &*self.signal;
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+        condvar.notify_one();
+    }
+
+    /// Sleep until [`Self::wake`] is called or `timeout` elapses.
+    fn wait(&self, timeout: Duration) {
+        let (lock, condvar) = &*self.signal;
+        let mut signalled = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !*signalled {
+            let result = condvar
+                .wait_timeout(signalled, timeout)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            signalled = result.0;
+        }
+        *signalled = false;
+    }
+}
+
 /// Start the loader thread; it decodes and reports back through `commands`.
-pub fn spawn_loader(loads: Receiver<LoadJob>, commands: Sender<Command>) {
+pub fn spawn_loader(loads: Receiver<LoadJob>, commands: Sender<Command>, waker: Waker) {
     std::thread::Builder::new()
         .name("lwe-loader".to_owned())
         .spawn(move || {
             while let Ok(job) = loads.recv() {
+                let started = Instant::now();
                 let message = match load(&job) {
                     Ok(loaded) => Command::Apply {
                         targets: job.targets.clone(),
@@ -121,9 +163,16 @@ pub fn spawn_loader(loads: Receiver<LoadJob>, commands: Sender<Command>) {
                         error,
                     },
                 };
+                tracing::debug!(
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0,
+                    spec = %job.spec,
+                    "wallpaper loaded"
+                );
                 if commands.send(message).is_err() {
                     break;
                 }
+                // Apply now instead of on the loop's next deadline.
+                waker.wake();
             }
         })
         .expect("the loader thread must start");
@@ -447,12 +496,17 @@ impl Drop for VideoPlayback {
 }
 
 /// Run the render loop. Blocks until [`Command::Shutdown`].
+///
+/// `boot` is the process start, used to report the start-to-first-frame time
+/// (NFR-5).
 pub fn run(
     config: Config,
     config_path: PathBuf,
     commands: Receiver<Command>,
     loads: Sender<LoadJob>,
     snapshot: Arc<Mutex<Snapshot>>,
+    boot: Instant,
+    waker: Waker,
 ) -> Result<(), String> {
     let config_dir = config_path
         .parent()
@@ -490,8 +544,13 @@ pub fn run(
         attach_retry_at: Instant::now(),
         attach_backoff: ATTACH_BACKOFF_MIN,
         monitor_count: 0,
+        boot,
+        startup_ms: None,
+        pending_loads: 0,
+        waker,
     };
 
+    state.adopt_stale_backup();
     state.attach_pending();
     state.publish();
     state.reload_assignments();
@@ -521,6 +580,11 @@ pub fn run(
         if !state.paused {
             state.tick_videos();
             state.renderer.render_all();
+            if state.renderer.presented_frames() > 0 {
+                // The first frame the GPU put on a surface is the video and
+                // shader equivalent of handing an image to the desktop (NFR-5).
+                state.note_first_frame();
+            }
         }
         state.hot_reload();
 
@@ -551,7 +615,8 @@ pub fn run(
             }
         }
         if wake > now {
-            std::thread::sleep(wake - now);
+            // Wait for the deadline, or for a finished load to interrupt it.
+            state.waker.wait(wake - now);
         } else {
             state.next_frame = now;
         }
@@ -590,9 +655,12 @@ struct State {
     loads: Sender<LoadJob>,
     snapshot: Arc<Mutex<Snapshot>>,
     attached: BTreeMap<MonitorId, SurfaceHandle>,
-    /// Decoded frames discarded by the drop-oldest policy (NFR-3).
+    /// Decoded frames discarded by the drop-oldest policy.
     frame_drops: u64,
     cache: HashMap<MonitorId, Cached>,
+    /// Loads sent to the loader but not applied or failed yet. Keeps the
+    /// desktop wallpaper from being repainted just before our own paint.
+    pending_loads: usize,
     videos: HashMap<MonitorId, VideoPlayback>,
     shader_files: HashMap<MonitorId, (PathBuf, SystemTime)>,
     paused: bool,
@@ -609,6 +677,12 @@ struct State {
     /// periodic monitor walk when every monitor already has a surface.
     monitor_count: usize,
     attach_backoff: Duration,
+    /// Process start, for the first-frame measurement (NFR-5).
+    boot: Instant,
+    /// Start to first wallpaper on screen, recorded once (NFR-5).
+    startup_ms: Option<f32>,
+    /// Signalled when a load finishes, so the loop stops sleeping.
+    waker: Waker,
 }
 
 struct Cached {
@@ -618,6 +692,20 @@ struct Cached {
 }
 
 impl State {
+    /// Record the moment the first wallpaper reached the screen (NFR-5).
+    ///
+    /// Two paths can make content visible: the OS desktop wallpaper call and
+    /// the first presented GPU frame. Whichever happens first wins; later
+    /// applies (a monitor added, a wallpaper changed) must not overwrite it.
+    fn note_first_frame(&mut self) {
+        if self.startup_ms.is_some() {
+            return;
+        }
+        let ms = self.boot.elapsed().as_secs_f32() * 1_000.0;
+        self.startup_ms = Some(ms);
+        tracing::info!(startup_ms = ms, "first wallpaper visible");
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
             Command::Config(config) => {
@@ -631,6 +719,7 @@ impl State {
                 loaded,
             } => {
                 let loaded = Arc::new(loaded);
+                let applied = targets.len();
                 for monitor in targets {
                     // Any new content replaces a running video.
                     self.videos.remove(&monitor);
@@ -678,19 +767,57 @@ impl State {
                     self.upload(&monitor);
                     tracing::info!(monitor = %monitor, wallpaper = %spec, "wallpaper applied");
                 }
+                self.pending_loads = self.pending_loads.saturating_sub(applied);
             }
             Command::LoadFailed {
                 targets,
                 spec,
                 error,
             } => {
-                for monitor in targets {
+                for monitor in targets.iter() {
                     tracing::warn!(monitor = %monitor, wallpaper = %spec, %error, "wallpaper failed to load");
                 }
+                self.pending_loads = self.pending_loads.saturating_sub(targets.len());
+                // Nothing will paint, so a wallpaper left over by a killed run
+                // can go back now instead of at shutdown.
+                self.release_desktop_wallpaper();
             }
             Command::SetPaused(paused) => {
-                self.paused = paused;
-                tracing::info!(paused, "rendering state changed");
+                if self.paused != paused {
+                    self.paused = paused;
+                    tracing::info!(paused, "rendering state changed");
+                    if paused {
+                        self.videos.clear();
+                        self.renderer.detach_all();
+                        self.release_gpu_if_unused();
+                    } else {
+                        let monitors: Vec<MonitorId> = self.cache.keys().cloned().collect();
+                        for monitor in monitors {
+                            let Some(cached) = self.cache.get(&monitor) else {
+                                continue;
+                            };
+                            let loaded = Arc::clone(&cached.loaded);
+                            match loaded.as_ref() {
+                                Loaded::Shader { .. } => self.upload(&monitor),
+                                Loaded::Video { path, info } => {
+                                    if let Some(handle) = self.attached.get(&monitor).copied() {
+                                        self.ensure_gpu_target(&monitor, handle);
+                                    }
+                                    self.videos.insert(
+                                        monitor.clone(),
+                                        VideoPlayback::spawn(
+                                            &monitor,
+                                            path.clone(),
+                                            info.clone(),
+                                            self.renderer.raw_d3d12_device(),
+                                        ),
+                                    );
+                                }
+                                Loaded::Image { .. } => {}
+                            }
+                        }
+                    }
+                }
             }
             Command::Shutdown => {}
         }
@@ -745,7 +872,9 @@ impl State {
                 tracing::warn!("loader thread stopped; cannot apply wallpapers");
                 return;
             }
+            self.pending_loads += 1;
         }
+        self.release_gpu_if_unused();
         self.release_desktop_wallpaper();
     }
 
@@ -774,6 +903,7 @@ impl State {
                     self.cache.remove(&monitor);
                     self.videos.remove(&monitor);
                     self.shader_files.remove(&monitor);
+                    self.release_gpu_if_unused();
                 }
                 DisplayEvent::MonitorChanged(monitor) => {
                     if let Some(handle) = self.attached.get(&monitor.id).copied() {
@@ -922,20 +1052,41 @@ impl State {
             // Frames arrive through `tick_videos`; nothing to upload yet.
             Loaded::Video { .. } => {}
         }
+        self.release_gpu_if_unused();
         self.release_desktop_wallpaper();
+    }
+
+    /// Release the GPU device when no monitor has active GPU content or an
+    /// active video stream waiting for its first frame.
+    fn release_gpu_if_unused(&mut self) {
+        if self.videos.is_empty() {
+            self.renderer.release_gpu_if_idle();
+        }
     }
 
     /// Put the user's wallpaper back when no monitor shows a still image.
     ///
     /// The desktop wallpaper is global, so it stays only while at least one
-    /// monitor displays a still image (INV-11).
+    /// monitor displays a still image (INV-11). A load still in flight also
+    /// keeps it: that paint is a few milliseconds away, and repainting the
+    /// user's wallpaper first would cost a full desktop refresh only to be
+    /// overwritten right after (NFR-5).
     fn release_desktop_wallpaper(&mut self) {
+        if self.pending_loads > 0 {
+            return;
+        }
         let still_in_use = self
             .cache
             .values()
             .any(|cached| matches!(cached.loaded.as_ref(), Loaded::Image { .. }));
         if !still_in_use {
             self.backend.restore_desktop_wallpaper();
+        }
+    }
+
+    fn adopt_stale_backup(&mut self) {
+        if let Some(backup) = lwe_platform::win32::wallpaper_backup_file() {
+            self.backend.restore_desktop_wallpaper_on_exit(Some(backup));
         }
     }
 
@@ -954,8 +1105,23 @@ impl State {
         fit: Fit,
     ) {
         self.renderer.detach(handle.0);
+        if rgba.is_empty() && self.backend.has_painted_this_session() {
+            self.release_gpu_if_unused();
+            return;
+        }
         if self.show_as_desktop_wallpaper(size, rgba) {
-            self.renderer.release_gpu_if_idle();
+            self.note_first_frame();
+            self.release_gpu_if_unused();
+            // The OS now owns the encoded wallpaper file; drop the decoded
+            // RGBA buffer from `cache` so 1080p/4K still images don't keep
+            // 8-33 MB of pixel data on the heap.
+            if let Some(cached) = self.cache.get_mut(monitor) {
+                cached.loaded = Arc::new(Loaded::Image {
+                    width: size.0,
+                    height: size.1,
+                    rgba: Vec::new(),
+                });
+            }
             return;
         }
         if self.ensure_gpu_target(monitor, handle) {
@@ -963,7 +1129,7 @@ impl State {
                 tracing::warn!(monitor = %monitor, %error, "failed to apply wallpaper");
             }
         }
-        self.renderer.release_gpu_if_idle();
+        self.release_gpu_if_unused();
     }
 
     /// Write the still image to the cache and let the OS paint the desktop.
@@ -977,18 +1143,34 @@ impl State {
                 return false;
             }
         }
+        let encode_started = Instant::now();
         if let Err(error) = lwe_media::image::save_png(&self.wallpaper_file, size.0, size.1, rgba) {
             tracing::warn!(path = %self.wallpaper_file.display(), %error, "cannot write the wallpaper image");
             return false;
         }
-        match self.backend.set_desktop_wallpaper(&self.wallpaper_file) {
-            Ok(true) => true,
+        let encoded_at = Instant::now();
+        tracing::debug!(
+            encode_ms = (encoded_at - encode_started).as_secs_f64() * 1_000.0,
+            "wallpaper image encoded"
+        );
+        let painted = match self.backend.set_desktop_wallpaper(&self.wallpaper_file) {
+            Ok(true) => {
+                tracing::debug!(
+                    set_ms = encoded_at.elapsed().as_secs_f64() * 1_000.0,
+                    "desktop wallpaper set"
+                );
+                true
+            }
             Ok(false) => false,
             Err(error) => {
                 tracing::warn!(%error, "cannot set the desktop wallpaper");
                 false
             }
+        };
+        if painted {
+            self.backend.mark_painted();
         }
+        painted
     }
 
     /// Upload due video frames, one per monitor per source interval.
@@ -1119,7 +1301,7 @@ impl State {
         let attached = self
             .attached
             .values()
-            .filter(|handle| self.renderer.has_target(handle.0))
+            .filter(|handle| self.renderer.has_content(handle.0))
             .count();
         let mut snapshot = match self.snapshot.lock() {
             Ok(snapshot) => snapshot,
@@ -1132,6 +1314,9 @@ impl State {
             assignments,
             attached,
             frame_drops: self.frame_drops,
+            gpu_frame_ms: self.renderer.gpu_frame_ms(),
+            gpu_frame_max_ms: self.renderer.gpu_frame_worst_ms(),
+            startup_ms: self.startup_ms,
             renderer_error: None,
         };
     }

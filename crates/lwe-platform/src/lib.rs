@@ -15,6 +15,9 @@ pub use lwe_core::native::NativeWindow;
 #[cfg(all(windows, feature = "backend-win32"))]
 pub mod win32;
 
+#[cfg(all(windows, feature = "backend-win32"))]
+pub use win32::Win32Backend;
+
 /// Resident working set of this process, in bytes.
 ///
 /// Diagnostic only: the daemon probe reports memory at each step of the attach
@@ -226,6 +229,17 @@ pub fn piped_child_stdout(_capacity: u32) -> Option<(std::process::Stdio, std::f
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceHandle(pub u64);
 
+/// One decoded NV12 video frame for backends with a native video presenter.
+pub struct VideoNv12Frame<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub y: &'a [u8],
+    pub y_stride: u32,
+    pub uv: &'a [u8],
+    pub uv_stride: u32,
+    pub fit: lwe_core::config::Fit,
+}
+
 /// What a backend can actually do. Policy degrades when a capability is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BackendCapabilities {
@@ -281,6 +295,26 @@ pub trait DisplayBackend: Send + fmt::Debug {
         None
     }
 
+    /// Present an NV12 video frame directly to `surface` without a `wgpu`
+    /// device (ADR-0009).
+    ///
+    /// Returns `Ok(false)` when the backend has no native video presenter; the
+    /// daemon then falls back to `lwe-render`.
+    fn present_video_nv12(
+        &mut self,
+        surface: SurfaceHandle,
+        frame: VideoNv12Frame<'_>,
+    ) -> Result<bool, PlatformError> {
+        let _ = (surface, frame);
+        Ok(false)
+    }
+
+    /// Release any native video presenter / swapchain resources for `surface`
+    /// (or all surfaces when `surface` is `None`).
+    fn release_video_presenter(&mut self, surface: Option<SurfaceHandle>) {
+        let _ = surface;
+    }
+
     /// Show a still image as the desktop wallpaper of the OS.
     ///
     /// Returns `Ok(false)` when the backend has no wallpaper API; the daemon
@@ -297,6 +331,21 @@ pub trait DisplayBackend: Send + fmt::Debug {
     /// [`Self::set_desktop_wallpaper`] call. Called when other content takes
     /// over and on shutdown (INV-11).
     fn restore_desktop_wallpaper(&mut self) {}
+
+    /// Adopt a stale backup path as the wallpaper to restore on exit, without
+    /// painting it now.
+    ///
+    /// Win32 only: the default implementation is a no-op on other backends.
+    #[cfg(all(windows, feature = "backend-win32"))]
+    fn restore_desktop_wallpaper_on_exit(&mut self, _path: Option<std::path::PathBuf>) {}
+    #[cfg(not(all(windows, feature = "backend-win32")))]
+    fn restore_desktop_wallpaper_on_exit(&mut self, _path: Option<std::path::PathBuf>) {}
+
+    fn has_painted_this_session(&self) -> bool {
+        false
+    }
+
+    fn mark_painted(&mut self) {}
 }
 
 /// Select the best backend compiled into this build.

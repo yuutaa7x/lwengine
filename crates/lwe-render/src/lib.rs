@@ -11,6 +11,7 @@ mod offscreen;
 mod renderer;
 mod shader;
 mod shared;
+mod timer;
 mod video;
 
 pub use fit::{FitTransform, fit_transform};

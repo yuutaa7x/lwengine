@@ -25,7 +25,6 @@ use lwe_core::monitor::MonitorId;
 use lwe_core::paths::ProjectPaths;
 use lwe_core::resolve::resolve_locator;
 use lwe_core::{VERSION, logging};
-use lwe_platform::MonitorInfo;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, error, info, warn};
 
@@ -74,6 +73,9 @@ struct AppState {
 }
 
 fn main() {
+    // Process start, before argument parsing or the runtime, so the
+    // start-to-first-frame measurement (NFR-5) covers everything.
+    let boot = Instant::now();
     let args = Args::parse();
 
     if let Some(mode) = args.probe_attach.as_deref() {
@@ -115,13 +117,13 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(error) = runtime.block_on(run(args)) {
+    if let Err(error) = runtime.block_on(run(args, boot)) {
         eprintln!("lwed: {error:#}");
         std::process::exit(1);
     }
 }
 
-async fn run(args: Args) -> anyhow::Result<()> {
+async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
     let paths = ProjectPaths::resolve().context("resolving per-user directories")?;
     let config_path = args.config.unwrap_or_else(|| paths.config_file());
 
@@ -167,28 +169,12 @@ async fn run(args: Args) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // Seed status with a short-lived backend so `lwe status` is useful before
-    // the render thread publishes its first snapshot.
-    let (initial_monitors, backend_name) = match lwe_platform::detect() {
-        Ok(backend) => (
-            backend.monitors().unwrap_or_default(),
-            backend.name().to_owned(),
-        ),
-        Err(error) => {
-            warn!(%error, "no display backend available");
-            (Vec::new(), "none".to_owned())
-        }
-    };
-
-    let snapshot = Arc::new(Mutex::new(Snapshot {
-        monitors: initial_monitors.clone(),
-        backend: backend_name.clone(),
-        ..Snapshot::default()
-    }));
+    let snapshot = Arc::new(Mutex::new(Snapshot::default()));
 
     let (command_tx, command_rx) = std_mpsc::channel::<RenderCommand>();
     let (load_tx, load_rx) = std_mpsc::channel::<LoadJob>();
-    render::spawn_loader(load_rx, command_tx.clone());
+    let waker = render::Waker::default();
+    render::spawn_loader(load_rx, command_tx.clone(), waker.clone());
 
     let render_handle = {
         let snapshot = Arc::clone(&snapshot);
@@ -202,6 +188,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
                     command_rx,
                     load_tx,
                     Arc::clone(&snapshot),
+                    boot,
+                    waker,
                 ) {
                     error!(%error, "render thread stopped");
                     if let Ok(mut state) = snapshot.lock() {
@@ -218,13 +206,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         snapshot,
         commands: command_tx.clone(),
     });
-
-    let monitors: Vec<MonitorInfo> = initial_monitors;
-    info!(
-        backend = %backend_name,
-        monitors = monitors.len(),
-        "display backend ready"
-    );
 
     let mut listener = ipc::transport::bind().context("binding the IPC listener")?;
     info!("ipc listener ready");
@@ -303,6 +284,9 @@ async fn dispatch(state: &AppState, request: &Request) -> Response {
                 assignments: snapshot.assignments,
                 attached: snapshot.attached,
                 frame_drops: snapshot.frame_drops,
+                gpu_frame_ms: snapshot.gpu_frame_ms,
+                gpu_frame_max_ms: snapshot.gpu_frame_max_ms,
+                startup_ms: snapshot.startup_ms,
             }
         }
         Command::ListMonitors => Payload::Monitors {

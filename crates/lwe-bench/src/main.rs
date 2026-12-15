@@ -1,17 +1,20 @@
 //! `lwe-bench` — performance harness.
 //!
-//! Three scenarios:
+//! Four scenarios:
 //!
 //! - `gradient` (default): offscreen gradient. Measures CPU-side frame encoding
 //!   and submission cost, not GPU execution time.
 //! - `video`: samples a **running** `lwed` over IPC and reports the numbers the
-//!   M2 exit criteria ask for: frame drops (NFR-3), CPU time (NFR-2) and private
-//!   working set (NFR-4) of the daemon process.
+//!   M2 exit criteria ask for: frame drops, CPU time (NFR-2) and private working
+//!   set (NFR-4) of the daemon process.
+//! - `gpu`: samples the daemon's own GPU timing for the attached content
+//!   (NFR-3): ≤ 4 ms per 1080p video frame, ≤ 2 ms for a simple shader.
 //! - `idle`: samples a **running** `lwed` that shows a still image and reports
 //!   CPU time as a share of one core (NFR-1). `--file` assigns an image first.
 //!
-//! `video` and `idle` measure the product as shipped, so a daemon must already
-//! render that content. `--file` assigns it first. The daemon is left running.
+//! `video`, `gpu` and `idle` measure the product as shipped, so a daemon must
+//! already render that content. `--file` assigns it first. The daemon is left
+//! running.
 
 use std::path::PathBuf;
 use std::str::FromStr as _;
@@ -25,19 +28,22 @@ use lwe_render::{Gpu, Gradient, Offscreen};
 
 /// NFR-4: private working set of `lwed` (the memory Task Manager shows).
 const MAX_PRIVATE_WORKING_SET_MB: f64 = 150.0;
-/// NFR-3: dropped frames as a share of presented frames.
+/// Dropped frames as a share of expected frames, an M2 exit criterion. NFR-3 is
+/// GPU time per frame, which the `gpu` scenario measures.
 const MAX_DROP_PERCENT: f64 = 0.5;
 /// NFR-2: CPU time as a share of one core while a video plays.
 const MAX_CPU_PERCENT: f64 = 8.0;
 /// NFR-1: CPU time as a share of one core while a still image is on screen.
 const MAX_IDLE_CPU_PERCENT: f64 = 2.0;
+/// NFR-3: GPU time per frame, 1080p video.
+const MAX_GPU_MS_VIDEO: f64 = 4.0;
 
 #[derive(Debug, Parser)]
 #[command(name = "lwe-bench", version, about = "LWEngine benchmarks")]
 struct Args {
-    /// Scenario: `gradient` (offscreen submit cost), `video` or `idle`
+    /// Scenario: `gradient` (offscreen submit cost), `video`, `gpu` or `idle`
     /// (running `lwed`).
-    #[arg(long, default_value = "gradient", value_parser = ["gradient", "video", "idle"])]
+    #[arg(long, default_value = "gradient", value_parser = ["gradient", "video", "gpu", "idle"])]
     scenario: String,
 
     /// Number of measured frames (`gradient`).
@@ -60,16 +66,22 @@ struct Args {
     #[arg(long, default_value_t = 30.0)]
     fps: f64,
 
-    /// Assign this file to every monitor before sampling: a video for `video`,
-    /// an image for `idle`.
+    /// Assign this file to every monitor before sampling: a video for `video`
+    /// and `gpu`, an image for `idle`.
     #[arg(long, value_name = "FILE")]
     file: Option<PathBuf>,
+
+    /// NFR-3 bound for `gpu`, in milliseconds: 4 for 1080p video, 2 for a
+    /// simple shader.
+    #[arg(long, default_value_t = MAX_GPU_MS_VIDEO)]
+    max_gpu_ms: f64,
 }
 
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     match args.scenario.as_str() {
         "video" => run_video(&args),
+        "gpu" => run_gpu(&args),
         "idle" => run_idle(&args),
         _ => run_gradient(&args),
     }
@@ -298,7 +310,7 @@ async fn sample_daemon(
         elapsed.as_secs_f64()
     );
     println!(
-        "frames:    {expected:.0} expected, {drops} dropped ({drop_percent:.2}%, NFR-3 max {MAX_DROP_PERCENT}%)"
+        "frames:    {expected:.0} expected, {drops} dropped ({drop_percent:.2}%, max {MAX_DROP_PERCENT}%)"
     );
     println!(
         "cpu:       {} (NFR-2 max {MAX_CPU_PERCENT}% of one core)",
@@ -328,6 +340,144 @@ async fn sample_daemon(
         if cpu_ok { "" } else { " (cpu)" },
         if private_ok { "" } else { " (private)" },
     );
+    Ok(passed)
+}
+
+// ---------------------------------------------------------------------------
+// gpu: NFR-3 — GPU time per frame of the attached content
+// ---------------------------------------------------------------------------
+
+fn run_gpu(args: &Args) -> anyhow::Result<()> {
+    let duration = parse_duration(&args.duration)?;
+    let interval = parse_duration(&args.interval)?;
+    if interval.is_zero() || duration.is_zero() {
+        bail!("--duration and --interval must be greater than zero");
+    }
+    if !args.max_gpu_ms.is_finite() || args.max_gpu_ms <= 0.0 {
+        bail!("--max-gpu-ms must be greater than zero");
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building the tokio runtime")?;
+    let passed = runtime.block_on(sample_gpu(args, duration, interval))?;
+    if !passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Sample the daemon's own GPU frame timing (NFR-3).
+///
+/// The timestamps come from the renderer (one draw bracketed by two timestamp
+/// queries), so this measures the GPU executing our frame, not the CPU cost of
+/// submitting it — that is what `video` and `gradient` cover.
+async fn sample_gpu(args: &Args, duration: Duration, interval: Duration) -> anyhow::Result<bool> {
+    let Payload::Pong { pid, version, .. } = send(1, Command::Ping).await? else {
+        bail!("lwed answered `ping` with an unexpected payload");
+    };
+    println!("lwe-bench: lwed {version} (pid {pid}), GPU frame sample");
+
+    let Payload::Status { attached, .. } = send(2, Command::Status).await? else {
+        bail!("lwed answered `status` with an unexpected payload");
+    };
+    if attached == 0 {
+        bail!(
+            "no monitor is rendering GPU content; assign a video or shader first \
+             (`lwe set video:<file> --all`)"
+        );
+    }
+
+    // The first measurement needs a few frames to land, and the timer reads one
+    // back every other frame at worst.
+    let mut average = None;
+    let mut worst = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let Payload::Status {
+            gpu_frame_ms,
+            gpu_frame_max_ms,
+            ..
+        } = send(3, Command::Status).await?
+        else {
+            bail!("lwed answered `status` with an unexpected payload");
+        };
+        if gpu_frame_ms.is_some() {
+            average = gpu_frame_ms;
+            worst = gpu_frame_max_ms;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let Some(first) = average else {
+        bail!(
+            "lwed reported no GPU frame time within 5s; the device may not support \
+             timestamp queries"
+        );
+    };
+    println!("gpu/frame: {first:.2} ms (initial)");
+    println!("bound:     {:.2} ms per frame (NFR-3)", args.max_gpu_ms);
+
+    let started = Instant::now();
+    let mut samples = 0u32;
+    let mut next_print = Duration::ZERO;
+    let mut averages: Vec<f64> = Vec::new();
+    let mut worst_observed = f64::from(worst.unwrap_or(first));
+
+    while started.elapsed() < duration {
+        tokio::time::sleep(interval).await;
+        let Payload::Status {
+            gpu_frame_ms,
+            gpu_frame_max_ms,
+            ..
+        } = send(10 + u64::from(samples), Command::Status).await?
+        else {
+            bail!("lwed answered `status` with an unexpected payload");
+        };
+        let Some(ms) = gpu_frame_ms else {
+            // The content stopped (paused, monitor lost); keep the samples
+            // taken so far rather than reporting a fabricated 0 ms.
+            continue;
+        };
+        averages.push(f64::from(ms));
+        if let Some(worst) = gpu_frame_max_ms {
+            worst_observed = worst_observed.max(f64::from(worst));
+        }
+        samples += 1;
+
+        if started.elapsed() >= next_print {
+            println!(
+                "t={:>5.1}s gpu={ms:.2} ms avg, {:.2} ms worst so far",
+                started.elapsed().as_secs_f64(),
+                worst_observed,
+            );
+            next_print = started.elapsed() + Duration::from_secs(10);
+        }
+    }
+
+    if averages.is_empty() {
+        bail!("no GPU frame time was reported during the sample window");
+    }
+    averages.sort_by(f64::total_cmp);
+    let median = averages[averages.len() / 2];
+
+    println!();
+    println!(
+        "sampled:   {:.1}s in {samples} samples",
+        started.elapsed().as_secs_f64()
+    );
+    println!("gpu:       median {median:.2} ms average, {worst_observed:.2} ms worst frame");
+    println!("bound:     {:.2} ms per frame (NFR-3)", args.max_gpu_ms);
+
+    let passed = within_nfr3(median, args.max_gpu_ms);
+    if passed && worst_observed > args.max_gpu_ms {
+        println!(
+            "note:      one frame took {worst_observed:.2} ms; NFR-3 gates the \
+             steady state, not a single hitch"
+        );
+    }
+    println!("verdict:   {}", if passed { "PASS" } else { "FAIL (gpu)" });
     Ok(passed)
 }
 
@@ -465,6 +615,11 @@ fn within_nfr1(cpu_percent: f64) -> bool {
     cpu_percent <= MAX_IDLE_CPU_PERCENT
 }
 
+/// NFR-3 gate: median GPU time per frame against the bound for the content.
+fn within_nfr3(median_ms: f64, max_ms: f64) -> bool {
+    median_ms <= max_ms
+}
+
 fn format_mb(bytes: Option<u64>) -> String {
     match bytes {
         Some(bytes) => format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)),
@@ -555,5 +710,17 @@ mod tests {
         assert!(within_nfr1(0.0));
         assert!(within_nfr1(MAX_IDLE_CPU_PERCENT));
         assert!(!within_nfr1(MAX_IDLE_CPU_PERCENT + 0.01));
+    }
+
+    #[test]
+    fn nfr3_gate_compares_against_the_content_bound() {
+        // NFR-3 has two bounds: 4 ms for 1080p video, 2 ms for a simple shader.
+        const MAX_GPU_MS_SHADER: f64 = 2.0;
+        assert!(within_nfr3(0.0, MAX_GPU_MS_VIDEO));
+        assert!(within_nfr3(MAX_GPU_MS_VIDEO, MAX_GPU_MS_VIDEO));
+        assert!(!within_nfr3(MAX_GPU_MS_VIDEO + 0.01, MAX_GPU_MS_VIDEO));
+        // A frame that fits the video bound may still miss the shader one.
+        assert!(within_nfr3(3.0, MAX_GPU_MS_VIDEO));
+        assert!(!within_nfr3(3.0, MAX_GPU_MS_SHADER));
     }
 }

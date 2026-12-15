@@ -3,6 +3,25 @@
 
 use crate::RenderError;
 
+/// Device features this build asks for, limited to what the adapter offers.
+///
+/// - `TEXTURE_FORMAT_NV12`: zero-copy video frames are NV12 textures.
+/// - Timestamp queries: GPU frame timing for NFR-3. A device without them
+///   still renders; the daemon then reports no GPU time instead of a wrong one.
+pub(crate) fn requested_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    let offered = adapter.features();
+    let mut features = wgpu::Features::empty();
+    if offered.contains(wgpu::Features::TEXTURE_FORMAT_NV12) {
+        features |= wgpu::Features::TEXTURE_FORMAT_NV12;
+    }
+    let timestamps =
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    if offered.contains(timestamps) {
+        features |= timestamps;
+    }
+    features
+}
+
 /// Owned wgpu instance, plus an adapter/device/queue acquired lazily.
 ///
 /// Every GPU resource is created on demand: the instance, then the adapter and
@@ -186,14 +205,7 @@ impl Gpu {
     }
 
     fn create_device(&mut self, adapter: wgpu::Adapter) -> Result<(), RenderError> {
-        let features = if adapter
-            .features()
-            .contains(wgpu::Features::TEXTURE_FORMAT_NV12)
-        {
-            wgpu::Features::TEXTURE_FORMAT_NV12
-        } else {
-            wgpu::Features::empty()
-        };
+        let features = requested_features(&adapter);
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("lwengine"),

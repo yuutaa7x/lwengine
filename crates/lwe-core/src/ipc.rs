@@ -125,6 +125,17 @@ pub enum Payload {
         /// Decoded video frames dropped by the drop-oldest backlog policy.
         #[serde(default)]
         frame_drops: u64,
+        /// Averaged GPU time per presented frame in milliseconds (NFR-3).
+        /// Absent on a device without timestamp queries.
+        #[serde(default)]
+        gpu_frame_ms: Option<f32>,
+        /// Slowest presented frame in milliseconds (NFR-3).
+        #[serde(default)]
+        gpu_frame_max_ms: Option<f32>,
+        /// Process start to the first wallpaper on screen, in milliseconds
+        /// (NFR-5). Absent until something has been shown.
+        #[serde(default)]
+        startup_ms: Option<f32>,
     },
     Monitors {
         monitors: Vec<MonitorInfo>,

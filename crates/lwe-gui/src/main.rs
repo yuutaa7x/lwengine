@@ -14,6 +14,7 @@
 //! preview thumbnails).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config_edit;
 mod ipc;

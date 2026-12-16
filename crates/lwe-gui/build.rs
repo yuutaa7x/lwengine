@@ -22,7 +22,35 @@ fn main() {
     let rc_path = out_dir.join("lwe-gui.rc");
     let obj_path = out_dir.join("lwe-gui-icon.o");
     let escaped = icon.display().to_string().replace('\\', "/");
-    std::fs::write(&rc_path, format!("1 ICON \"{escaped}\"\n"))
+    let rc_content = format!(
+        "1 ICON \"{escaped}\"\n\
+\n\
+1 VERSIONINFO\n\
+FILEVERSION 0,1,0,0\n\
+PRODUCTVERSION 0,1,0,0\n\
+FILEOS 0x40004\n\
+FILETYPE 0x1\n\
+{{\n\
+  BLOCK \"StringFileInfo\"\n\
+  {{\n\
+    BLOCK \"040904B0\"\n\
+    {{\n\
+      VALUE \"FileDescription\", \"LWEngine GUI\"\n\
+      VALUE \"ProductName\", \"LWEngine\"\n\
+      VALUE \"CompanyName\", \"LWEngine\"\n\
+      VALUE \"FileVersion\", \"0.1.0\"\n\
+      VALUE \"ProductVersion\", \"0.1.0\"\n\
+      VALUE \"OriginalFilename\", \"lwe-gui.exe\"\n\
+      VALUE \"InternalName\", \"lwe-gui\"\n\
+    }}\n\
+  }}\n\
+  BLOCK \"VarFileInfo\"\n\
+  {{\n\
+    VALUE \"Translation\", 0x409, 1200\n\
+  }}\n\
+}}\n"
+    );
+    std::fs::write(&rc_path, rc_content)
         .expect("writing the icon resource script");
 
     let compiled = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

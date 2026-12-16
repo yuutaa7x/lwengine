@@ -26,7 +26,8 @@ Pilih **Exit** di menu tray untuk keluar.
   dan grid thumbnail 128px. Gambar PNG/JPEG/WebP di-decode langsung; video dan
   AVIF mengambil satu frame lewat `ffmpeg` (placeholder bila `ffmpeg` tidak ada).
   Klik tile untuk memilih, lalu **Apply to all monitors** atau **Apply to selected
-  monitor**.
+  monitor**. Tombol **Delete file…** menghapus file terpilih dari disk setelah
+  konfirmasi (assignment yang menunjuk file itu ikut dibersihkan).
 - **Monitors** — pilih target monitor, assign wallpaper terpilih, atau clear
   assignment per monitor / default.
 - **Power & Media** — ubah `pause_on_fullscreen`, `pause_on_battery_below`,

@@ -83,6 +83,13 @@ enum Action {
     SaveSettings,
     Rescan,
     DropPaths(Vec<PathBuf>),
+    RequestDelete {
+        path: PathBuf,
+    },
+    ConfirmDelete {
+        path: PathBuf,
+    },
+    CancelDelete,
 }
 
 /// Bridge between `lwe_core::ipc::Payload::Status` and the window, so the
@@ -157,6 +164,8 @@ struct LweApp {
     scanned_folders: Vec<PathBuf>,
     scan_errors: Vec<String>,
     folder_pick: Option<Receiver<Option<PathBuf>>>,
+    /// File waiting for the user to confirm permanent deletion.
+    pending_delete: Option<PathBuf>,
     notice: Option<Notice>,
     tray: Option<TrayIcon>,
     tray_menu: TrayMenuIds,
@@ -201,6 +210,7 @@ impl LweApp {
             scanned_folders: Vec::new(),
             scan_errors: Vec::new(),
             folder_pick: None,
+            pending_delete: None,
             notice: None,
             tray,
             tray_menu,
@@ -685,7 +695,59 @@ impl LweApp {
                 self.client.send(CallKind::Library, IpcCommand::LibraryScan);
             }
             Action::DropPaths(paths) => self.handle_drops(paths),
+            Action::RequestDelete { path } => {
+                if self.items.iter().any(|item| item.path == path) {
+                    self.pending_delete = Some(path);
+                } else {
+                    self.notice_err("that file is no longer in the library list");
+                }
+            }
+            Action::ConfirmDelete { path } => self.delete_library_file(&path),
+            Action::CancelDelete => self.pending_delete = None,
         }
+    }
+
+    /// Delete a library file after the confirmation modal, then clean up the
+    /// grid and clear any daemon assignment that pointed at it.
+    fn delete_library_file(&mut self, path: &Path) {
+        self.pending_delete = None;
+        if !self.items.iter().any(|item| item.path == path) {
+            self.notice_err("that file is no longer in the library list");
+            return;
+        }
+        let targets = assignment_clear_targets(&self.assignments, path);
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                let name = file_name(path);
+                self.notice_err(format!(
+                    "cannot delete {name}: {error} (is lwed still using it?)"
+                ));
+                return;
+            }
+        }
+        let removed_spec = self
+            .items
+            .iter()
+            .find(|item| item.path == path)
+            .map(spec_for_item);
+        self.items.retain(|item| item.path != path);
+        self.thumbnails.remove(path);
+        if self.selection.as_deref() == removed_spec.as_deref() {
+            self.selection = None;
+        }
+        for target in targets {
+            let (monitor, all) = match target {
+                Some(monitor) => (Some(monitor), false),
+                None => (None, true),
+            };
+            self.client.send(
+                CallKind::Action,
+                IpcCommand::ClearWallpaper { monitor, all },
+            );
+        }
+        self.notice_ok(format!("deleted {}", file_name(path)));
     }
 
     fn apply_spec(&mut self, spec: WallpaperSpec, monitor: Option<String>) {
@@ -877,6 +939,7 @@ impl LweApp {
             }
         });
 
+        let delete_target = self.selected_library_path();
         ui.add_space(8.0);
         ui.group(|ui| {
             ui.set_width(ui.available_width());
@@ -917,6 +980,17 @@ impl LweApp {
                         monitor: Some(monitor.clone()),
                         all: false,
                     });
+                }
+                ui.separator();
+                let delete_button =
+                    ui.add_enabled(delete_target.is_some(), egui::Button::new("Delete file…"));
+                if delete_button.clicked()
+                    && let Some(path) = &delete_target
+                {
+                    actions.push(Action::RequestDelete { path: path.clone() });
+                }
+                if delete_target.is_none() {
+                    delete_button.on_hover_text("Select a wallpaper from the grid first");
                 }
             });
             ui.horizontal(|ui| {
@@ -1345,6 +1419,49 @@ impl LweApp {
         });
     }
 
+    fn selected_library_path(&self) -> Option<PathBuf> {
+        let selection = self.selection.as_deref()?;
+        self.items
+            .iter()
+            .find(|item| spec_for_item(item) == selection)
+            .map(|item| item.path.clone())
+    }
+
+    fn ui_delete_modal(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let Some(path) = self.pending_delete.clone() else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("delete_file_modal")).show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Delete wallpaper file?");
+            ui.add_space(6.0);
+            ui.label(RichText::new(path.display().to_string()).monospace());
+            ui.add_space(6.0);
+            ui.label("This permanently deletes the file from disk and cannot be undone.");
+            ui.label(
+                RichText::new("Assignments pointing to this file will be cleared.")
+                    .weak()
+                    .small(),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let delete = ui.add(
+                    egui::Button::new(RichText::new("Delete file").color(Color32::WHITE))
+                        .fill(Color32::from_rgb(0xb0, 0x2a, 0x2a)),
+                );
+                if delete.clicked() {
+                    actions.push(Action::ConfirmDelete { path: path.clone() });
+                }
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelDelete);
+                }
+            });
+        });
+        if modal.should_close() {
+            actions.push(Action::CancelDelete);
+        }
+    }
+
     fn monitor_label(&self, id: &str) -> String {
         self.monitors
             .iter()
@@ -1384,6 +1501,7 @@ impl App for LweApp {
                 Tab::PowerMedia => self.ui_power_media(ui, &mut actions),
                 Tab::Status => self.ui_status(ui, &mut actions),
             });
+            self.ui_delete_modal(ctx, &mut actions);
         }
 
         for action in actions {
@@ -1518,6 +1636,59 @@ fn format_uptime(seconds: u64) -> String {
     } else {
         format!("{secs}s")
     }
+}
+
+/// File name for notices, falling back to the full path.
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Compare two paths, tolerating casing/short-name differences when both
+/// still exist on disk.
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Assignments that explicitly use `path` and therefore must be cleared when
+/// the file is deleted. `None` targets the `[default]` section (`--all`).
+///
+/// Monitor entries that merely inherit `[default]` are skipped: clearing the
+/// default entry covers them without touching unrelated per-monitor overrides.
+fn assignment_clear_targets(entries: &[AssignmentEntry], path: &Path) -> Vec<Option<String>> {
+    let mut targets = Vec::new();
+    for entry in entries {
+        let Some(spec) = &entry.spec else {
+            continue;
+        };
+        if spec.source() == WallpaperSource::Shader {
+            continue;
+        }
+        if !paths_equal(Path::new(spec.locator()), path) {
+            continue;
+        }
+        let target = if entry.scope == "monitor" {
+            match &entry.monitor {
+                Some(id) => Some(id.clone()),
+                None => continue,
+            }
+        } else if entry.scope == "default" && entry.monitor.is_none() {
+            None
+        } else {
+            continue;
+        };
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
 }
 
 /// Build a wallpaper spec from a media file path.
@@ -1683,6 +1854,37 @@ mod tests {
         let truncated = truncate_name(long, 10);
         assert_eq!(truncated.chars().count(), 10);
         assert!(truncated.ends_with('…'));
+    }
+
+    fn assignment(monitor: Option<&str>, scope: &str, spec: &str) -> AssignmentEntry {
+        AssignmentEntry {
+            monitor: monitor.map(str::to_owned),
+            scope: scope.to_owned(),
+            spec: Some(parse_spec(spec).expect("valid spec")),
+            fit: None,
+        }
+    }
+
+    #[test]
+    fn delete_clears_explicit_assignments_for_that_file() {
+        let target = Path::new("C:/wallpapers/a.png");
+        let entries = vec![
+            assignment(None, "default", "image:C:/wallpapers/a.png"),
+            assignment(Some("m1"), "monitor", "image:C:/wallpapers/a.png"),
+            // Inherits default; clearing default is enough.
+            assignment(Some("m2"), "default", "image:C:/wallpapers/a.png"),
+            assignment(Some("m3"), "monitor", "image:C:/wallpapers/other.png"),
+            assignment(Some("m4"), "monitor", "shader:plasma"),
+            AssignmentEntry {
+                monitor: Some("m5".to_owned()),
+                scope: "none".to_owned(),
+                spec: None,
+                fit: None,
+            },
+        ];
+        let targets = assignment_clear_targets(&entries, target);
+        assert_eq!(targets, vec![None, Some("m1".to_owned())]);
+        assert!(assignment_clear_targets(&entries, Path::new("C:/wallpapers/none.png")).is_empty());
     }
 
     #[test]

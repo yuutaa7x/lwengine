@@ -15,7 +15,9 @@ All entries here are under `Unreleased` until they land on `main`.
   128px thumbnail grid. PNG/JPEG/WebP decode in-process; videos and AVIF extract
   a frame through `ffmpeg` (placeholder tile when unavailable). Click a tile to
   select it and apply it to all monitors or a specific monitor; drag-and-drop a
-  file to assign it or a folder to add it to the library.
+  file to assign it or a folder to add it to the library. Selected library files
+  can be permanently deleted from disk after a confirmation modal; assignments
+  pointing at that file are cleared.
 - Power & Media tab edits `[general]` and `[media]` and writes `config.toml`
   through `toml_edit`, preserving comments and unknown fields, then sends
   `Reload`. Values are validated before the file is replaced.

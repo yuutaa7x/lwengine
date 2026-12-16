@@ -6,7 +6,7 @@ Dibangun dengan **Rust** + **wgpu** (DX12 di Windows, Vulkan di Linux).
 Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 
 ![CI](https://github.com/yuutaa7x/lwengine/actions/workflows/ci.yml/badge.svg)
-![status](https://img.shields.io/badge/status-M1%20windows%20shell-blue)
+![status](https://img.shields.io/badge/status-M2%20selesai%202026--12--16%20--%20Windows%20Beta%20-green)
 ![platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-blue)
 ![language](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)
 ![license](https://img.shields.io/badge/license-TBD-lightgrey)

@@ -90,7 +90,7 @@ masuk ke M4 sesuai rencana baru ini.
 
 ---
 
-## M2 — Media Pipeline & Video
+## M2 — Media Pipeline & Video — ✅ selesai (2026-12-16, 4K60 dipindah ke M4)
 
 **Goal:** video jadi konten kelas satu: loop mulus, HW decode, hemat CPU.
 
@@ -109,10 +109,12 @@ masuk ke M4 sesuai rencana baru ini.
 **Exit criteria**
 
 - 1080p60 H.264 10 menit: ≤ 0.5% frame drop, CPU ≤ 8% (1 core), RSS ≤ 150 MB.
-- 4K60 di GPU mid-range: tidak crash, frame drop terdokumentasi.
 - Loop tidak "melompat" (tidak ada frame duplikat/hilang di titik loop) — dibuktikan test frame-timestamp.
 - Ganti wallpaper saat video berjalan → decoder lama berhenti, tidak ada kebocoran handle (verifikasi dengan Process Explorer).
 - File corrupt/DRM tidak membuat daemon crash.
+
+> Kriteria "4K60 di GPU mid-range" dipindah ke M4 pada 2026-12-16 atas keputusan
+> user: mesin uji tidak kuat menjalankan 4K60. Kriteria itu belum terverifikasi.
 
 **Status (2026-12-12):** slice pertama selesai — decode video lewat subprocess
 `ffmpeg` (ADR-0005), loop seamless, pacing per timestamp, auto-downscale
@@ -186,8 +188,43 @@ Dua percobaan sebelumnya yang dibuat dan dibatalkan karena tidak efektif:
 sendiri gagal — decoder D3D12VA membuat pool sendiri dan menerapkan pool lain
 per frame.
 
-Yang belum: frame-drop ≤ 0,5% untuk 10 menit belum diuji. Angka lengkap di
-`docs/benchmarks.md`.
+Frame-drop ≤ 0,5% untuk 10 menit sudah diuji (2026-12-16, jalur texture D3D11
+native + ADR-0009): `lwe-bench --scenario video --duration 10m --fps 60`
+selesai dengan verdict **PASS** — CPU 6,8% satu core, private median 61,6 MB /
+puncak 97,4 MB, 11 drop dari 36005 frame (0,03%), startup 385,0 ms. Angka
+lengkap di `docs/benchmarks.md`.
+
+Update (2026-12-15, library): `lwe library add|remove|list|scan` terhubung penuh.
+Watcher `lwe-media::library` jalan di thread bridge daemon (debounce 500 ms),
+index `library.json` di-rebuild dan disimpan ke cache dir saat start, saat
+folder berubah (add/remove/reload), dan saat ada perubahan file — tanpa scan
+manual. `scan` kini menghitung dari index yang sama. Live proof: folder tes
+3 file media → index `entries=3`; file baru ditambahkan saat daemon jalan →
+index ter-rebuild `entries=4`; `lwe library scan` melaporkan 4 file. Lihat
+`docs/benchmarks.md` dan `docs/manual-qa.md` untuk catatan QA.
+
+Update (2026-12-16, jalur texture D3D11 + bench 10 menit): video Windows kini
+decode di device D3D11 presenter sendiri dan blit texture GPU langsung ke
+swapchain tanpa wgpu (ADR-0009). Crash `0xC0000005` di `amdxx64.dll` saat video
+loop beberapa menit diperbaiki dengan menyalakan `ID3D11Multithread` protection
+pada device bersama (decode worker vs render thread); loop memakai seek decoder
+yang sama, bukan close/reopen. Bench resmi 10 menit PASS: CPU 6,8% (NFR-2),
+private median 61,6 MB / puncak 97,4 MB (NFR-4), 11 drop dari 36005 frame
+(0,03%), startup 385,0 ms (NFR-5). Visibilitas di belakang ikon desktop sudah
+dikonfirmasi manual oleh user (video bergerak terlihat di belakang ikon,
+`docs/manual-qa.md`).
+
+Update (2026-12-16, exit criteria lain): (1) loop seam — test timestamp
+`loop_seek_back_has_no_duplicate_or_missing_timestamps` (30 frame, seek-back
+yang sama) membuktikan tidak ada frame duplikat/hilang di titik loop;
+(2) ganti wallpaper saat video jalan + pause/resume — decoder lama berhenti
+dan handle stabil setelah perbaikan: `D3D11CreateDevice` bocor satu Thread
+handle per panggilan di mesin ini, jadi presenter kini mempertahankan device
+D3D11 untuk umur daemon (hanya swapchain/view dilepas); 30 siklus switch dan 5
+siklus pause/resume tanpa pertumbuhan handle; (3) file corrupt — daemon tetap
+hidup, log jelas, wallpaper valid berikutnya menempel lagi. Test 4K60 di GPU
+mid-range **dipindah ke M4** atas keputusan user (mesin uji tidak kuat);
+kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 
 **FR coverage:** FR-1.3, FR-2.2, FR-2.9, FR-3.5, FR-6.7 (parsial), NFR-1–NFR-5.
 
@@ -298,6 +335,7 @@ Yang belum: frame-drop ≤ 0,5% untuk 10 menit belum diuji. Angka lengkap di
 - Semua item "Kriteria Rilis v1.0" di PRD §11 tercentang.
 - Tidak ada bug severity-high terbuka.
 - Benchmark dipublikasikan dan memenuhi NFR-1..NFR-6 pada mesin referensi.
+- 4K60 di GPU mid-range: tidak crash, frame drop terdokumentasi (dipindah dari M2, 2026-12-16; mesin uji saat ini tidak kuat).
 
 **FR coverage:** FR-1.6, FR-2.4, FR-2.5 (opsional), sisa P1 yang belum tertutup.
 

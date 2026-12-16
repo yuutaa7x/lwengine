@@ -25,10 +25,12 @@ use lwe_core::config::{Config, Fit, HwDecode, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
 use lwe_core::resolve::resolve_locator;
 use lwe_media::image::load_image_capped;
-#[cfg(all(windows, feature = "video-ffmpeg"))]
-use lwe_media::video::SharedFrame;
 use lwe_media::video::{self, HwAccel, VideoDecoder, VideoFrame, VideoInfo};
-use lwe_platform::{DisplayBackend, DisplayEvent, MonitorInfo, SurfaceHandle};
+#[cfg(all(windows, feature = "video-ffmpeg"))]
+use lwe_media::video::{SharedFrame, TextureFrame};
+#[cfg(all(windows, feature = "video-ffmpeg"))]
+use lwe_platform::VideoTextureFrame;
+use lwe_platform::{DisplayBackend, DisplayEvent, MonitorInfo, SurfaceHandle, VideoNv12Frame};
 use lwe_render::{Nv12Planes, Renderer, builtin_shader};
 
 /// A wallpaper decoded and ready for the GPU.
@@ -270,8 +272,9 @@ enum DecodedVideoFrame {
     Cpu(VideoFrame),
     #[cfg(all(windows, feature = "video-ffmpeg"))]
     Shared(SharedFrame),
+    #[cfg(all(windows, feature = "video-ffmpeg"))]
+    Texture(TextureFrame),
 }
-
 /// One monitor's video: a worker that decodes, and the pacing state.
 struct VideoPlayback {
     frames: Option<Receiver<DecodedVideoFrame>>,
@@ -308,7 +311,8 @@ impl VideoPlayback {
                         // available. Without it every HW frame is transferred to CPU,
                         // which costs more than software decode on the measured machine.
                         let mut shared_disabled = info.hwaccel != Some("d3d12va") || _worker_device.is_none();
-                        tracing::debug!(_worker_device = ?_worker_device, shared_disabled, "video worker start");
+                        let mut texture_disabled = decode_info.hwaccel != Some("d3d11va") || _worker_device.is_none();
+                        tracing::debug!(_worker_device = ?_worker_device, shared_disabled, texture_disabled, "video worker start");
 
                         let mut decoder_exhausted = false;
                         'decode: loop {
@@ -333,9 +337,28 @@ impl VideoPlayback {
                                     Some((luma, chroma)) => (Some(luma), Some(chroma)),
                                     None => (None, None),
                                 };
-                                tracing::debug!(monitor = %worker_monitor, shared_disabled, hwaccel = ?info.hwaccel, "decode iteration");
+                                tracing::debug!(monitor = %worker_monitor, shared_disabled, texture_disabled, hwaccel = ?info.hwaccel, "decode iteration");
+                                let mut decoded_restart = false;
                                 let decoded = {
-                                    if info.hwaccel.is_some() && !shared_disabled {
+                                    if decode_info.hwaccel == Some("d3d11va") && !texture_disabled && !decoder.external_device() {
+                                        tracing::warn!(monitor = %worker_monitor, "d3d11va without external device; using CPU path");
+                                        texture_disabled = true;
+                                    }
+                                    if decode_info.hwaccel == Some("d3d11va") && !texture_disabled {
+                                        match decoder.next_texture_frame() {
+                                            Ok(Some(tex)) => Some(Ok(DecodedVideoFrame::Texture(tex))),
+                                            Ok(None) => {
+                                                decoder_exhausted = true;
+                                                None
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(monitor = %worker_monitor, %error, "texture decode failed; restarting software");
+                                                texture_disabled = true;
+                                                decoded_restart = true;
+                                                None
+                                            }
+                                        }
+                                    } else if info.hwaccel.is_some() && !shared_disabled {
                                         match decoder.next_shared_frame() {
                                             Ok(Some(shared)) => {
                                                 tracing::debug!(monitor = %worker_monitor, "shared frame ok");
@@ -367,6 +390,9 @@ impl VideoPlayback {
                                         }
                                     }
                                 };
+                                if decoded_restart {
+                                    break;
+                                }
                                 match decoded {
                                     None => break,
                                     Some(Err(error)) => {
@@ -387,10 +413,16 @@ impl VideoPlayback {
                             // After a decode loop, if shared path was disabled due to
                             // failure and decoder is not exhausted, restart with software
                             // decode (hwaccel off) to avoid the expensive CPU transfer path.
-                            if shared_disabled && info.hwaccel.is_some() && !decoder_exhausted {
+                            if shared_disabled && info.hwaccel.is_some() && !decoder_exhausted && decode_info.hwaccel != Some("d3d11va") {
                                 tracing::info!(monitor = %worker_monitor, "restarting decoder in software mode after shared failure");
                                 decode_info.hwaccel = None;
                                 shared_disabled = false;
+                                continue 'decode;
+                            } else if texture_disabled && decode_info.hwaccel == Some("d3d11va") && _worker_device.is_some() && !decoder_exhausted {
+                                tracing::info!(monitor = %worker_monitor, "restarting decoder in software mode after texture failure");
+                                decode_info.hwaccel = None;
+                                texture_disabled = false;
+                                shared_disabled = true;
                                 continue 'decode;
                             } else if shared_disabled && info.hwaccel.is_some() && decoder_exhausted {
                                 tracing::info!(monitor = %worker_monitor, "shared failed and decoder exhausted; not restarting");
@@ -623,6 +655,7 @@ pub fn run(
     }
 
     state.renderer.detach_all();
+    state.backend.release_video_presenter(None);
     for (_, handle) in std::mem::take(&mut state.attached) {
         let _ = state.backend.destroy_surface(handle);
     }
@@ -706,6 +739,14 @@ impl State {
         tracing::info!(startup_ms = ms, "first wallpaper visible");
     }
 
+    /// Release the native D3D11 presenter for a monitor before its video or
+    /// surface goes away, so the DXGI swapchain dies before the HWND (INV-11).
+    fn release_video_presenter_for(&mut self, monitor: &MonitorId) {
+        if let Some(handle) = self.attached.get(monitor).copied() {
+            self.backend.release_video_presenter(Some(handle));
+        }
+    }
+
     fn handle(&mut self, command: Command) {
         match command {
             Command::Config(config) => {
@@ -723,19 +764,35 @@ impl State {
                 for monitor in targets {
                     // Any new content replaces a running video.
                     self.videos.remove(&monitor);
+                    self.release_video_presenter_for(&monitor);
                     if let Loaded::Video { path, info } = loaded.as_ref() {
                         // Zero-copy decode needs our device, so bring the GPU up
-                        // before the worker opens the decoder.
-                        if let Some(handle) = self.attached.get(&monitor).copied() {
-                            self.ensure_gpu_target(&monitor, handle);
+                        // before the worker opens the decoder. A native D3D11
+                        // presenter (ADR-0009) needs no wgpu device, so skip the
+                        // GPU target there and let tick_videos present natively.
+                        let native = self.backend.capabilities().native_video_presenter;
+                        if !native {
+                            if let Some(handle) = self.attached.get(&monitor).copied() {
+                                self.ensure_gpu_target(&monitor, handle);
+                            }
                         }
                         self.videos.insert(
                             monitor.clone(),
                             VideoPlayback::spawn(
                                 &monitor,
                                 path.clone(),
-                                info.clone(),
-                                self.renderer.raw_d3d12_device(),
+                                {
+                                    let mut spawn_info = info.clone();
+                                    if native && spawn_info.hwaccel.is_some() {
+                                        spawn_info.hwaccel = Some("d3d11va");
+                                    }
+                                    spawn_info
+                                },
+                                if native {
+                                    self.backend.native_video_device()
+                                } else {
+                                    self.renderer.raw_d3d12_device()
+                                },
                             ),
                         );
                         tracing::info!(
@@ -787,6 +844,9 @@ impl State {
                     self.paused = paused;
                     tracing::info!(paused, "rendering state changed");
                     if paused {
+                        for monitor in self.attached.keys().cloned().collect::<Vec<_>>() {
+                            self.release_video_presenter_for(&monitor);
+                        }
                         self.videos.clear();
                         self.renderer.detach_all();
                         self.release_gpu_if_unused();
@@ -800,16 +860,29 @@ impl State {
                             match loaded.as_ref() {
                                 Loaded::Shader { .. } => self.upload(&monitor),
                                 Loaded::Video { path, info } => {
-                                    if let Some(handle) = self.attached.get(&monitor).copied() {
-                                        self.ensure_gpu_target(&monitor, handle);
+                                    let native = self.backend.capabilities().native_video_presenter;
+                                    if !native {
+                                        if let Some(handle) = self.attached.get(&monitor).copied() {
+                                            self.ensure_gpu_target(&monitor, handle);
+                                        }
                                     }
                                     self.videos.insert(
                                         monitor.clone(),
                                         VideoPlayback::spawn(
                                             &monitor,
                                             path.clone(),
-                                            info.clone(),
-                                            self.renderer.raw_d3d12_device(),
+                                            {
+                                                let mut spawn_info = info.clone();
+                                                if native && spawn_info.hwaccel.is_some() {
+                                                    spawn_info.hwaccel = Some("d3d11va");
+                                                }
+                                                spawn_info
+                                            },
+                                            if native {
+                                                self.backend.native_video_device()
+                                            } else {
+                                                self.renderer.raw_d3d12_device()
+                                            },
                                         ),
                                     );
                                 }
@@ -849,6 +922,7 @@ impl State {
                     self.shader_files.remove(&monitor.id);
                 }
                 self.videos.remove(&monitor.id);
+                self.release_video_presenter_for(&monitor.id);
                 continue;
             };
 
@@ -896,6 +970,7 @@ impl State {
                     self.attach_pending();
                 }
                 DisplayEvent::MonitorRemoved(monitor) => {
+                    self.release_video_presenter_for(&monitor);
                     if let Some(handle) = self.attached.remove(&monitor) {
                         self.renderer.detach(handle.0);
                         let _ = self.backend.destroy_surface(handle);
@@ -927,6 +1002,7 @@ impl State {
     }
 
     fn rebuild(&mut self) {
+        self.backend.release_video_presenter(None);
         self.renderer.detach_all();
         for (_, handle) in std::mem::take(&mut self.attached) {
             let _ = self.backend.destroy_surface(handle);
@@ -1209,10 +1285,6 @@ impl State {
                 .map(|cached| cached.fit)
                 .unwrap_or(Fit::Cover);
             if let Some(handle) = self.attached.get(&monitor).copied() {
-                if !self.renderer.has_target(handle.0) && !self.ensure_gpu_target(&monitor, handle)
-                {
-                    continue;
-                }
                 match frame {
                     // The CPU path is used on every backend, and on Windows it is
                     // also the software fallback when shared-texture decode fails
@@ -1224,6 +1296,39 @@ impl State {
                             luma,
                             chroma,
                         } = cpu;
+                        // Native D3D11 presenter first (ADR-0009): no wgpu
+                        // device is created for this frame. Strides are tight
+                        // (`width * height` luma, `width * height / 2` chroma).
+                        let presented = self
+                            .backend
+                            .present_video_nv12(
+                                handle,
+                                VideoNv12Frame {
+                                    width,
+                                    height,
+                                    y: &luma,
+                                    y_stride: width,
+                                    uv: &chroma,
+                                    uv_stride: width,
+                                    fit,
+                                },
+                            )
+                            .ok()
+                            .unwrap_or(false);
+                        if presented {
+                            // Native presents never touch wgpu, so the main loop's
+                            // `presented_frames` check cannot see this one (NFR-5).
+                            self.note_first_frame();
+                            if let Some(playback) = self.videos.get(&monitor) {
+                                let _ = playback.recycle.send((luma, chroma));
+                            }
+                            continue;
+                        }
+                        if !self.renderer.has_target(handle.0)
+                            && !self.ensure_gpu_target(&monitor, handle)
+                        {
+                            continue;
+                        }
                         let planes = Nv12Planes {
                             size: (width, height),
                             luma: &luma,
@@ -1234,6 +1339,28 @@ impl State {
                         }
                         if let Some(playback) = self.videos.get(&monitor) {
                             let _ = playback.recycle.send((luma, chroma));
+                        }
+                    }
+                    #[cfg(all(windows, feature = "video-ffmpeg"))]
+                    DecodedVideoFrame::Texture(tex) => {
+                        let presented = self.backend.present_video_texture(
+                            handle,
+                            VideoTextureFrame {
+                                texture_ptr: tex.texture_ptr,
+                                array_slice: tex.array_slice,
+                                width: tex.width,
+                                height: tex.height,
+                                fit,
+                            },
+                        );
+                        match presented {
+                            Ok(true) => self.note_first_frame(),
+                            Ok(false) => {
+                                tracing::debug!(monitor = %monitor, "present_video_texture unsupported")
+                            }
+                            Err(error) => {
+                                tracing::debug!(monitor = %monitor, %error, "present_video_texture failed")
+                            }
                         }
                     }
                     #[cfg(all(windows, feature = "video-ffmpeg"))]
@@ -1298,10 +1425,15 @@ impl State {
             .iter()
             .filter(|monitor| assignment::resolve(&self.config, &monitor.id).is_some())
             .count();
+        // A native video presenter never creates a wgpu target, so `attached`
+        // must count monitors with a running video as rendering too (ADR-0009).
+        // Tools such as `lwe-bench --scenario video` refuse to run at 0.
         let attached = self
             .attached
-            .values()
-            .filter(|handle| self.renderer.has_content(handle.0))
+            .iter()
+            .filter(|(monitor, handle)| {
+                self.renderer.has_content(handle.0) || self.videos.contains_key(*monitor)
+            })
             .count();
         let mut snapshot = match self.snapshot.lock() {
             Ok(snapshot) => snapshot,

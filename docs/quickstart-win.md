@@ -48,9 +48,10 @@ lwe set image:D:\Wallpapers\aurora.jpg --all
 lwe status                       # pastikan "rendering" bertambah
 ```
 
-File baru di folder library **tidak** terindeks otomatis selama watcher belum
-ada (lihat `docs/ROADMAP.md`, M2): jalankan `lwe library scan` lagi atau pakai
-path lengkap di `lwe set`.
+Watcher di daemon memantau folder library (debounce 500 ms) dan membangun ulang
+index di cache dir (`library.json`), jadi file baru atau terhapus ikut terbaca
+tanpa `lwe library scan`. Kalau watcher gagal start (mis. batas watch OS),
+daemon tetap jalan dan scan manual dipakai.
 
 ## Kalau ada masalah
 

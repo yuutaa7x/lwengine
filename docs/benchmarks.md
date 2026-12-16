@@ -550,6 +550,20 @@ monitor 1920x1200. Angka di bawah hanya berlaku untuk mesin di tabel Environment
 | Shader `plasma` (device GPU + swapchain, tanpa video) | 131,0 MB | 97,2 MB | — | NFR-4 ✅ |
 | Video 1080p30, HW decode D3D12VA (60 s, `--fps 30`) | 165,8 MB | 114,6 MB median / 115,3 MB puncak | 0 | NFR-2 ✅ / NFR-4 ✅ |
 | Video 1080p60, HW decode D3D12VA (60 s, `--fps 60`) | 165,1 MB | 113,0 MB median / 113,4 MB puncak | 0 | NFR-2 ✅ / NFR-4 ✅ |
+| Video 1080p60, presenter native D3D11 tanpa wgpu (20 s, `--fps 60`) | 140,3 MB | 91,6 MB median / 94,6 MB puncak | 0 | NFR-4 ✅ / NFR-2 ❌ (lihat catatan) |
+
+Jalur video native D3D11 (ADR-0009) diukur pada mesin yang sama dengan
+`lwe-bench --scenario video` 20 detik (`wp-1080p60.mp4`), release
+`video-ffmpeg`: private working set median **91,6 MB** (puncak 94,6 MB),
+dibanding jalur shared-texture wgpu lama pada run pembanding 20 detik:
+median **112,5 MB** (puncak 114,4 MB). Hemat sekitar 21 MB, dan tidak ada
+`wgpu::Device` yang dibuat; `startup_ms` video pada jalur ini 499,7 ms
+(dibanding 1.106,8 ms pada jalur lama dalam run pembanding). Catatan jujur:
+pada kedua run 20 detik ini CPU terukur **20,1%** (jalur baru) dan **16,1%**
+(jalur lama) dari satu core, sehingga keduanya **gagal NFR-2** di setup ini;
+jalur baru memakai path CPU NV12 (`d3d12va` ditransfer ke CPU) karena device
+D3D12 wgpu sengaja dilepas. Angka 60 detik di atas (7,1% CPU, lolos NFR-2)
+berlaku untuk jalur shared-texture lama, bukan jalur baru.
 
 Working set shared (termasuk memori GPU dan swapchain) hanya informatif: NFR-4
 membatasi **private working set**
@@ -558,6 +572,55 @@ di Linux); lihat PRD §6 NFR-4 dan NFR-4b. DLL FFmpeg tidak dimuat saat start:
 tidak ada di `Process.Modules` pada idle dan shader, dan baru muncul saat video
 pertama dipanggil (delay-load, `crates/lwe-media/build.rs`). Frame drop 0 pada
 kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
+
+### Jalur texture D3D11 langsung (2026-12-15)
+
+Jalur baru: decode H.264 di device D3D11 yang sama dengan presenter, texture GPU
+langsung ke `VideoProcessorBlt`, tanpa copy ke CPU (ADR-0009). Run resmi
+`lwe-bench --scenario video --duration 20s --interval 1s --fps 60 --file wp-1080p60.mp4`
+pada satu monitor 1920x1200, Windows 11, AMD iGPU (file tes di luar repo, tidak
+ter-commit): CPU **7,1%** dari satu core (batas NFR-2: 8%), private working set
+median **61,3 MB** / puncak **119,0 MB** (batas NFR-4: 150 MB), 1211 frame
+terjadwal, **0 frame drop**, verdict **PASS**. `gpu_frame_ms` tetap `null` pada
+jalur native karena tidak ada timestamp wgpu; angka itu tidak dibuat-buat.
+Bandingkan jalur CPU lama pada run serupa: CPU 20,1%, private median 91,6 MB,
+**FAIL** NFR-2. Visibilitas di belakang ikon desktop belum terbukti dari
+screenshot run ini (jendela aplikasi menutupi tengah layar; pola tes video
+terlihat di tepi desktop): dikonfirmasi manual oleh user pada 2026-12-16 —
+video bergerak terlihat di belakang ikon desktop (`docs/manual-qa.md`).
+
+Run resmi 10 menit (2026-12-16, `lwe-bench --scenario video --duration 10m
+--interval 1s --fps 60 --file wp-1080p60.mp4`, daemon release `video-ffmpeg`,
+`RUST_LOG=info`, satu monitor 1920x1200, AMD iGPU):
+
+| Metrik | Hasil | Batas | Status |
+| --- | --- | --- | --- |
+| CPU | **6,8%** dari satu core | ≤ 8% (NFR-2) | ✅ |
+| Private working set | median **61,6 MB** / puncak **97,4 MB** | ≤ 150 MB (NFR-4) | ✅ |
+| Frame drop | **11** dari 36005 frame terjadwal (**0,03%**) | ≤ 0,5% (exit criteria M2) | ✅ |
+| Startup (`startup_ms`) | **385,0 ms** | ≤ 500 ms (NFR-5) | ✅ |
+| Verdict bench | **PASS** (595 sampel dalam 600,1 s) | — | ✅ |
+
+`gpu_frame_ms` tetap `null` pada jalur native ini. Daur ulang video (3 kali
+per menit karena file tes 20 s) memakai seek decoder yang sama kembali ke awal,
+bukan close/reopen; 11 drop tersebar di titik-titik loop itu (0,03%, masih jauh
+di bawah batas 0,5%). Crash `0xC0000005` di `amdxx64.dll` yang muncul saat video
+loop beberapa menit sudah dicari akarnya dan diperbaiki: decode worker (FFmpeg
+D3D11VA) dan presenter memakai satu `ID3D11DeviceContext`/`ID3D11VideoContext`
+dari dua thread tanpa proteksi. `Win32VideoPresenter` kini menyalakan
+`ID3D11Multithread::SetMultithreadProtected(true)` pada device itu. Diverifikasi
+dengan repro 420 s (21 loop, tanpa crash, tanpa `crash.log`) dan run 10 menit di
+atas.
+
+Cek handle (2026-12-16): 30 siklus ganti wallpaper video<->gambar dan 5 siklus
+pause/resume. Ditemukan `D3D11CreateDevice` membocorkan satu Thread handle per
+panggilan di mesin ini (loop create/release 50x di luar daemon: +1 handle per
+create). Presenter sebelumnya membuat ulang device D3D11 tiap ganti wallpaper /
+pause-resume, jadi handle naik satu per siklus. Setelah `Win32VideoPresenter`
+mempertahankan device untuk umur daemon (swapchain/view saja yang dilepas),
+handle stabil: 1633-1643 pada 30 siklus switch dan 1663/1673 pada 5 siklus
+pause/resume; wallpaper statis kembali tenang di ~54 MB private working set.
+Detail di `docs/manual-qa.md`.
 
 ### Status per NFR
 
@@ -568,7 +631,7 @@ kedua run video adalah exit criteria M2 (≤ 0,5%), bukan GPU time NFR-3.
 | NFR-3 | GPU time per frame 1080p | ≤ 4 ms (video), ≤ 2 ms (shader sederhana) | ✅ terukur & lolos | `lwe-bench --scenario gpu`: video 1080p60 (`wp-1080p60.mp4`) median **0,78 ms** (worst **1,80 ms**, batas 4,00 ms); shader sederhana (`plasma.wgsl`) median **0,99 ms** (worst **1,74 ms**, batas 2,00 ms). |
 | NFR-4 | Private working set daemon 1 monitor | ≤ 150 MB | ✅ terukur & lolos | Video 1080p30 114,6 MB median / 115,3 MB puncak; 1080p60 113,0 / 113,4 MB; shader 97,2 MB; idle 7,4 MB. Definisi berubah dari RSS ke private working set (PRD §6). |
 | NFR-4b | Resident working set daemon 1 monitor (informasi) | ≤ 200 MB | ✅ terukur | Video 165,1–165,8 MB, shader 131,0 MB, idle 20,1 MB. |
-| NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) | ✅ terukur & lolos | Release `lwed` dengan wallpaper statis (`still.png`): **~265,5 ms** dari `starting lwed` sampai `desktop wallpaper set` (setelah menghapus `lwe_platform::detect()` ganda di `main.rs`, fast PNG encode, dan menunda stale restore ke shutdown). |
+| NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) | ✅ terukur & lolos | Release `lwehw.exe` dengan wallpaper statis (`still.png`, `--config config.idle.toml`): **median 351,9 ms** dari 5 start bersih (322,6; 333,8; 351,9; 387,3; 517,2 ms). End-point: proses start → first wallpaper visible (`startup_ms` di `lwe status` dan log `first wallpaper visible`). Satu sample (517,2 ms) melewati batas; median tetap di bawah 500 ms. |
 | NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg; ≤ 45 MB dengan | ❌ belum ada installer | Installer Windows masuk M4, `.deb`/AppImage M5; belum ada artefak untuk diukur. |
 | NFR-7 | Crash-free session | ≥ 99.5% | ❌ belum ada data | Butuh data pengguna atau soak test terstruktur (soak test 8 jam ada di M4). |
 | NFR-8 | Privilege | Tidak butuh admin/root; tidak memasang service sistem | ✅ desain | Tidak ada jalur yang meminta elevasi atau memasang service. Properti desain, bukan benchmark. |

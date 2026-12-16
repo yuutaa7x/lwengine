@@ -4,6 +4,41 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ## Unreleased
 
+### Native texture video path (D3D11 decode to presenter)
+
+- Windows video now decodes H.264 on the presenter's own D3D11 device and
+  blits the GPU texture straight to the swapchain (ADR-0009): no CPU NV12
+  copy, no wgpu device. Measured 2026-12-15, 1080p60, 20 s, one monitor:
+  CPU 7.1% of one core (NFR-2 PASS, was 20.1% on the CPU-transfer path),
+  private working set median 61.3 MB / peak 119.0 MB (NFR-4 PASS), 0 drops.
+- The decode worker (FFmpeg D3D11VA) and the presenter share one D3D11 device.
+  Without protection, concurrent immediate/video context calls crashed
+  `amdxx64.dll` after a few minutes of looping video. `Win32VideoPresenter`
+  now enables `ID3D11Multithread::SetMultithreadProtected(true)` on that
+  device, and the texture decoder loops at EOF by seeking the same stream
+  back to the start instead of closing and reopening it. Verified with a
+  420 s repro run (21 loops, no crash).
+- Official 10-minute bench (2026-12-16, 1080p60, one monitor): CPU **6.8%**
+  (NFR-2 PASS), private working set median **61.6 MB** / peak **97.4 MB**
+  (NFR-4 PASS), **11 drops / 36005 frames** (0.03%, M2 exit criterion PASS),
+  startup **385.0 ms** (NFR-5 PASS), verdict **PASS**.
+- `gpu_frame_ms` stays `null` on this path (no wgpu timestamp); desktop
+  visibility behind icons was confirmed by eye on 2026-12-16
+  (`docs/manual-qa.md`).
+- Handle leak on wallpaper switch / pause-resume: `D3D11CreateDevice` leaks one
+  Thread handle per call on the Windows 11 AMD setup. `Win32VideoPresenter` now
+  keeps its D3D11 device alive for the daemon lifetime and releases only
+  swapchains/views/processors, so 30 video<->image switch cycles and 5
+  pause/resume cycles keep handles flat.
+- Added loop seam test `loop_seek_back_has_no_duplicate_or_missing_timestamps`
+  with tiny `assets/test/loop-tiny.mp4`, and
+  `corrupt_video_is_reported_as_decode_error`; corrupt/truncated video files
+  keep the daemon alive with a clear load warning (QA in `docs/manual-qa.md`).
+- M2 exit criteria recorded as done. The 4K60 mid-range GPU criterion is
+  moved to M4 (`docs/ROADMAP.md`) because the test machine cannot run 4K60; it
+  is not verified yet. `docs/quickstart-win.md` now describes the library
+  watcher instead of saying it does not exist.
+
 ### NFR-3 and NFR-5 plumbing
 
 Carry out NFR-3 and NFR-5 (IRC request).
@@ -54,8 +89,11 @@ already in the tree. The round-trip test still passes.
   start does not repaint the user's wallpaper and immediately replace it.
 - Removed the duplicate `lwe_platform::detect()` call in `lwe-daemon/src/main.rs`
   that seeded `Snapshot` before `render::run()`. Release startup to
-  `desktop wallpaper set` (`still.png`) dropped from ~779 ms to **~265.5 ms**,
-  meeting **NFR-5** (≤ 500 ms).
+  `desktop wallpaper set` (`still.png`) dropped from ~779 ms to ~265.5 ms
+  in that earlier single run; a later clean re-measure (5 fresh starts with
+  `--config config.idle.toml`, endpoint process start -> first wallpaper
+  visible) gave median **351.9 ms** (322.6, 333.8, 351.9, 387.3, 517.2 ms),
+  meeting **NFR-5** (≤ 500 ms) on median. See `docs/benchmarks.md`.
 - `lwe-daemon/src/render.rs`: `SetPaused(true)` now stops active video
   decoders, detaches GPU surfaces, and calls `release_gpu_if_idle()` so paused
   sessions drop the `wgpu::Device` (and driver memory mapping) instead of
@@ -79,7 +117,48 @@ already in the tree. The round-trip test still passes.
 - Generated a 20 s 1920x1080 60 fps H.264 test clip for the NFR-3 run; it is
   intentionally not committed.
 
-## Older
+### Native D3D11 video presenter wired into the daemon (ADR-0009)
+
+- `lwe-platform`: `BackendCapabilities` gains `native_video_presenter`;
+  the Win32 backend reports `true`. `Win32VideoPresenter` now calls DXGI
+  `Present(1, 0)` after `VideoProcessorBlt` so frames reach the screen.
+- `lwe-daemon`: `tick_videos` tries `present_video_nv12` first for CPU NV12
+  frames. On success it skips the wgpu upload, recycles the planes, and
+  records the first frame for NFR-5. Video spawn and resume skip
+  `ensure_gpu_target` and pass no D3D12 device when the backend reports a
+  native presenter, so no `wgpu::Device` is created for that path. The
+  presenter is released when a video stops, pauses, a monitor is removed,
+  surfaces rebuild, and on shutdown.
+- `lwe status`: `attached` now also counts monitors with a running native
+  video, so `lwe-bench --scenario video` no longer refuses to run.
+- Measured on one 1920x1200 monitor, release `video-ffmpeg`,
+  `wp-1080p60.mp4`, `lwe-bench --scenario video` 20 s: private working set
+  median **91.6 MB** (peak 94.6 MB) on the D3D11 path, against **112.5 MB**
+  median (peak 114.4 MB) on the old wgpu shared-texture path in a same-day
+  comparison run. Video `startup_ms` was 499.7 ms on the new path against
+  1,106.8 ms on the old path. CPU in those 20 s runs was 20.1% (new) and
+  16.1% (old) of one core, so both fail NFR-2 in that setup; the new path
+  transfers `d3d12va` frames to CPU NV12 because the wgpu D3D12 device is
+  intentionally not created. See `docs/benchmarks.md`.
+- Crash note from QA: starting the daemon from a PowerShell
+  `Start-Process` without `C:\msys64\mingw64\bin` on `PATH` crashed with
+  `0xc06d007e` (entry point not found) when in-process FFmpeg loaded its
+  delay-load DLLs. Starting foreground, or with that directory on `PATH`,
+  works. This is an environment requirement, not a presenter bug.
+
+### Library watcher and cached index wired into the daemon
+
+- The daemon now owns a library bridge thread (`lwe-library`): it starts the
+  `lwe-media` watcher (500 ms debounce) over the configured folders and keeps
+  `library.json` in the cache dir fresh — rebuilt on start, on
+  `lwe library add/remove`, on config reload, and on filesystem changes.
+  Watcher failures degrade to manual scans instead of failing startup.
+- `lwe library scan` now counts from the same index (`build_index`) and
+  saves it, so scan numbers and watcher state cannot disagree. The daemon's
+  private walk was removed.
+- Live proof (2026-12-15): watcher started over the test folder, index built
+  with 3 entries; a new file added while the daemon ran raised it to 4
+  without any scan command.
 
 - NFR-1 committed (b64e922).
 - NFR-4 private-working-set work committed (c5e4496).

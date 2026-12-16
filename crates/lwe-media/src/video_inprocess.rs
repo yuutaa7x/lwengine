@@ -88,6 +88,58 @@ unsafe fn external_d3d12_device(
     None
 }
 
+/// Wrap our own `ID3D11Device` in an FFmpeg D3D11VA device context.
+/// FFmpeg releases the interface on dealloc, so hand it an AddRef + forget.
+#[cfg(windows)]
+unsafe fn external_d3d11_device(
+    ht: ffmpeg::ffi::AVHWDeviceType,
+    device_ptr: Option<isize>,
+) -> Option<*mut ffmpeg::ffi::AVBufferRef> {
+    use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+    use windows::core::Interface;
+    let pointer = device_ptr? as *mut std::ffi::c_void;
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: FFmpeg C FFI; ht is D3D11VA and result is checked.
+    let mut buf = unsafe { ffmpeg::ffi::av_hwdevice_ctx_alloc(ht) };
+    if buf.is_null() {
+        return None;
+    }
+    // SAFETY: pointer is a live ID3D11Device owned by the presenter.
+    let owned = unsafe { <ID3D11Device as Interface>::from_raw_borrowed(&pointer) }.cloned();
+    match owned {
+        Some(device) => std::mem::forget(device),
+        None => {
+            // SAFETY: buf came from FFmpeg, still uninitialized.
+            unsafe { ffmpeg::ffi::av_buffer_unref(&mut buf) };
+            return None;
+        }
+    }
+    // SAFETY: FFmpeg just allocated context and hwctx; device is first field.
+    let initialized = unsafe {
+        let hw_ctx = (*buf).data as *mut ffmpeg::ffi::AVHWDeviceContext;
+        let d3d11 = (*hw_ctx).hwctx as *mut ffmpeg::ffi::AVD3D11VADeviceContext;
+        (*d3d11).device = pointer as *mut _;
+        ffmpeg::ffi::av_hwdevice_ctx_init(buf) >= 0
+    };
+    if initialized {
+        Some(buf)
+    } else {
+        // SAFETY: buf is ours and fully unref'd here.
+        unsafe { ffmpeg::ffi::av_buffer_unref(&mut buf) };
+        None
+    }
+}
+
+#[cfg(not(windows))]
+unsafe fn external_d3d11_device(
+    _ht: ffmpeg::ffi::AVHWDeviceType,
+    _device_ptr: Option<isize>,
+) -> Option<*mut ffmpeg::ffi::AVBufferRef> {
+    None
+}
+
 /// Let the decoder's textures live in a shared heap and allow simultaneous
 /// access, which the zero-copy import and the shared-handle path both need.
 ///
@@ -118,6 +170,25 @@ unsafe fn set_d3d12_frame_flags(_name: &str, _hw_device_ctx: *mut ffmpeg::ffi::A
 /// being displayed and the one on its way.
 #[cfg(windows)]
 const HELD_SHARED_FRAMES: usize = 2;
+
+/// Texture frames handed to the D3D11 video presenter.
+///
+/// The presenter builds its input view from the texture and keeps a clone
+/// until the next frame replaces it. Holding only two frames let the decode
+/// worker return a pool slot to FFmpeg while the presenter still had a view
+/// on it. Eight slots cover the pipe backlog (1), the frame being presented,
+/// the presenter's held clone, and several frames of driver latency; pool
+/// slots beyond that are returned normally. The `TextureFrame`s dropped in
+/// the render thread also Release their AddRef, so the texture itself stays
+/// alive while any view exists.
+///
+/// Playback loops by seeking the same decoder back to the start, so a
+/// normal run never closes and reopens its D3D11 device context. The shared
+/// device context is serialized across the decode worker and the presenter
+/// by D3D11 multithread protection (enabled in `Win32VideoPresenter`):
+/// concurrent calls on the immediate/video context crashed amdxx64.dll.
+#[cfg(windows)]
+const HELD_TEXTURE_FRAMES: usize = 8;
 
 fn is_hw_pixel(fmt: ffmpeg::util::format::Pixel) -> bool {
     matches!(
@@ -261,6 +332,10 @@ pub struct VideoDecoder {
     eof_sent: bool,
     luma_bytes: usize,
     chroma_bytes: usize,
+    /// Presentation timestamps of frames returned by `next_frame_with`, so
+    /// tests can check the loop seam for duplicate or missing frames.
+    #[cfg(test)]
+    decoded_pts: Vec<i64>,
 }
 
 impl VideoDecoder {
@@ -294,6 +369,8 @@ unsafe {
                 // import is needed (true zero-copy).
                 let foreign = if name == "d3d12va" {
                     unsafe { external_d3d12_device(ht, device_ptr) }
+                } else if name == "d3d11va" {
+                    unsafe { external_d3d11_device(ht, device_ptr) }
                 } else {
                     None
                 };
@@ -339,6 +416,8 @@ unsafe {
             eof_sent: false,
             luma_bytes: VideoFrame::luma_bytes(info.width, info.height),
             chroma_bytes: VideoFrame::chroma_bytes(info.width, info.height),
+            #[cfg(test)]
+            decoded_pts: Vec::new(),
         })
     }
 
@@ -519,6 +598,127 @@ unsafe {
         }
     }
 
+
+            /// Decode next frame on our D3D11 device; pixels stay in GPU texture.
+    /// Err when not external D3D11VA (caller falls back to software restart).
+    /// At EOF the same decoder seeks back to the start and continues, so a
+    /// looping wallpaper never closes and reopens its device context.
+    /// `Ok(None)` only when the seek-back fails (caller falls back). Frame
+    /// held in pool (cap HELD_TEXTURE_FRAMES).
+    #[cfg(windows)]
+    pub fn next_texture_frame(&mut self) -> Result<Option<TextureFrame>, MediaError> {
+        if !self.external_device {
+            return Err(MediaError::Unsupported(
+                "texture frames need an external D3D11VA device".to_owned(),
+            ));
+        }
+        loop {
+            let mut frame = ffmpeg::util::frame::video::Video::empty();
+            match self.decoder.receive_frame(&mut frame) {
+                Ok(()) => {
+                    let fmt = frame.format();
+                    if fmt != ffmpeg::util::format::Pixel::D3D11
+                        && fmt != ffmpeg::util::format::Pixel::D3D11VA_VLD
+                    {
+                        return Err(MediaError::Unsupported(format!(
+                            "texture path needs D3D11 frames, got {fmt:?}"
+                        )));
+                    }
+                    // SAFETY: D3D11 HW frames: data[0]=ID3D11Texture2D*, data[1]=slice index.
+                    let (texture_ptr, slice) = unsafe {
+                        (
+                            (*frame.as_ptr()).data[0] as *mut std::ffi::c_void,
+                            (*frame.as_ptr()).data[1] as u32,
+                        )
+                    };
+                    if texture_ptr.is_null() {
+                        return Err(MediaError::Decode("null D3D11 texture".to_owned()));
+                    }
+                    // SAFETY: texture is live; AddRef via IUnknown vtable index 1.
+                    unsafe {
+                        let vtable = *(texture_ptr as *mut *mut usize);
+                        let addref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                            std::mem::transmute(vtable.add(1).read());
+                        addref(texture_ptr);
+                    }
+                    let out = TextureFrame {
+                        width: frame.width(),
+                        height: frame.height(),
+                        texture_ptr: texture_ptr as isize,
+                        array_slice: slice,
+                    };
+                    self.held.push_back(frame);
+                    while self.held.len() > HELD_TEXTURE_FRAMES {
+                        self.held.pop_front();
+                    }
+                    return Ok(Some(out));
+                }
+                Err(ffmpeg::Error::Eof) => {
+                    match self.rewind_texture_stream() {
+                        Ok(true) => continue,
+                        Ok(false) => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::ffi::EAGAIN => {}
+                Err(e) => return Err(MediaError::Decode(format!("receive_frame: {e}"))),
+            }
+            match self.feed_one_packet() {
+                Ok(true) => continue,
+                Ok(false) => {
+                    if !self.eof_sent {
+                        self.decoder.send_eof().ok();
+                        self.eof_sent = true;
+                        continue;
+                    }
+                    match self.rewind_texture_stream() {
+                        Ok(true) => continue,
+                        Ok(false) => return Ok(None),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Seek the texture decoder back to the first frame and flush it, so
+    /// playback loops without closing and reopening the D3D11 device
+    /// context. Returns `Ok(false)` when the container cannot seek; the
+    /// caller then falls back instead of spinning. The held pool is
+    /// drained first: its frames may still be sampled by the presenter,
+    /// and `avcodec_flush_buffers` must not run while the presenter holds
+    /// a view on a pool texture. Dropping them here is safe because the
+    /// previous frame was already presented (the channel is empty at EOF).
+    #[cfg(windows)]
+    fn rewind_texture_stream(&mut self) -> Result<bool, MediaError> {
+        self.rewind_stream()
+    }
+
+    /// Seek the decoder back to the first frame and flush it (shared by the
+    /// texture loop and its unit test). Returns `Ok(false)` when the container
+    /// cannot seek. The held pool is dropped first on Windows: its frames may
+    /// still be sampled by the presenter, and `avcodec_flush_buffers` must not
+    /// run while the presenter holds a view on a pool texture.
+    fn rewind_stream(&mut self) -> Result<bool, MediaError> {
+        #[cfg(windows)]
+        self.held.clear();
+        let start = self
+            .ictx
+            .streams()
+            .best(ffmpeg::media::Type::Video)
+            .map(|stream| stream.start_time())
+            .unwrap_or(0)
+            .max(0);
+        if let Err(error) = self.ictx.seek(start, ..start) {
+            tracing::debug!(%error, "texture decoder seek-back failed");
+            return Ok(false);
+        }
+        self.decoder.flush();
+        self.eof_sent = false;
+        Ok(true)
+    }
+
     pub fn next_frame_with(
         &mut self,
         luma_buf: Option<Vec<u8>>,
@@ -529,6 +729,8 @@ unsafe {
             let mut frame = ffmpeg::util::frame::video::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
+                    #[cfg(test)]
+                    self.decoded_pts.push(frame.pts().unwrap_or(-1));
                     // Transfer from HW if needed.
                     let sw_frame = if is_hw_pixel(frame.format()) {
                         let mut sw = ffmpeg::util::frame::video::Video::empty();
@@ -736,4 +938,68 @@ unsafe fn create_d3d12_shared_handle(
         MediaError::Decode(format!("CreateSharedHandle: {e}"))
     })?;
     Ok(handle)
+}
+
+#[cfg(test)]
+mod inprocess_tests {
+    use super::*;
+
+    fn test_asset(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/test")
+            .join(name)
+    }
+
+    fn drain(decoder: &mut VideoDecoder) {
+        while decoder
+            .next_frame_with(None, None)
+            .expect("software decode must succeed")
+            .is_some()
+        {}
+    }
+
+    #[test]
+    fn loop_seek_back_has_no_duplicate_or_missing_timestamps() {
+        let path = test_asset("loop-tiny.mp4");
+        let info = probe(&path, 0, HwAccel::Off).expect("probe must work on the test clip");
+        assert_eq!(info.fps, 30.0);
+        assert_eq!(info.source, (96, 64));
+        let mut decoder = VideoDecoder::open(&path, &info, None).expect("decoder must open");
+        drain(&mut decoder);
+        let first = std::mem::take(&mut decoder.decoded_pts);
+        assert_eq!(first.len(), 30, "first pass must deliver all 30 frames");
+        assert!(decoder.rewind_stream().expect("rewind must not fail"));
+        drain(&mut decoder);
+        let second = std::mem::take(&mut decoder.decoded_pts);
+        assert_eq!(second.len(), 30, "second pass must deliver all 30 frames");
+        assert_eq!(second, first, "loop pass must repeat the same timestamps");
+        // The seam is last frame of pass 1 -> first frame of pass 2. A repeat
+        // or a skip at the seam would show as an equal or double step.
+        assert_ne!(second.first(), first.last());
+        let step = first[1] - first[0];
+        assert!(step > 0, "timestamps must increase");
+        for pair in first.windows(2) {
+            assert_eq!(pair[1] - pair[0], step, "no gap or duplicate inside a pass");
+        }
+        // 30 frames at 30 fps span exactly 29 intervals; the pass ends on the
+        // last frame and the next pass starts on the first frame, so the seam
+        // has neither a repeated frame nor a skipped frame.
+        assert_eq!(first[29] - first[0], 29 * step);
+        assert_eq!(second[0], first[0]);
+    }
+
+    #[test]
+    fn corrupt_video_is_reported_as_decode_error() {
+        let path = std::env::temp_dir().join(format!(
+            "lwe-media-{}-corrupt.mp4",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"this is not a video file").expect("must write corrupt file");
+        let error = probe(&path, 0, HwAccel::Off).expect_err("corrupt file must fail to probe");
+        assert!(
+            matches!(error, MediaError::Decode(_)),
+            "corrupt input must be a typed decode error, got {error:?}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
 }

@@ -10,7 +10,7 @@ Read order: this file → `docs/PRD.md` (requirements, IDs) → `docs/ROADMAP.md
 
 A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Two binaries: `lwed` (daemon, owns displays and render loop) and `lwe` (CLI client, talks over local IPC). A GUI is planned, not present.
 
-**Current state: M2 in progress.** The workspace builds and runs: config,
+**Current state: M2 done (2026-12-16); M3 is next.** The 4K60 mid-range GPU check moved to M4 because the test machine cannot run 4K60. The workspace builds and runs: The workspace builds and runs: config,
 logging, path resolution, IPC (named pipe / Unix socket), CLI, `doctor`, and two
 platform backends — `win32` (wallpaper window parented to the desktop shell) and
 `headless`. On Windows `lwed` renders an image, a video, or a WGSL shader behind
@@ -23,24 +23,25 @@ Known gaps (do not report these as new bugs):
 - Linux is still `headless`; the x11 and wayland backends are M5/M6. M4 is
   Hardening & v1.0 and needs no Linux machine.
 - Video decodes through an external `ffmpeg`/`ffprobe` process by default
-  (ADR-0005): frames still come back through a pipe (no zero-copy path), there
-  is no library watcher, and `lwe library` is still missing. An optional
+  (ADR-0005): frames still come back through a pipe (no zero-copy path) unless
+  the optional `video-ffmpeg` feature is enabled. `lwe library
+  add|remove|list|scan` exists, and the daemon watches the configured library
+  folders to keep the cached index fresh. An optional
   in-process path exists behind the `video-ffmpeg` feature (`ffmpeg-next`), with
   hardware decode (D3D11VA/DXVA2/VAAPI) and software fallback.
-- NFR-2 is met only on the zero-copy path (Windows + `video-ffmpeg` + D3D12VA +
-  release build): 5.5–7.3% of one core for 1080p60. Every other path still
-  misses it — the default subprocess path costs 20–22% of one core in total
-  (`lwed` ~14%, `ffmpeg` ~6%) for 1080p60 with D3D11VA. See
-  `docs/benchmarks.md`.
+- NFR-2 is met on the no-copy paths (Windows + `video-ffmpeg` + release build):
+  1080p60 measured 6.8% of one core in the official 10-minute bench on the
+  native D3D11 texture presenter (ADR-0009). The default subprocess path still
+  misses it — 20–22% of one core in total (`lwed` ~14%, `ffmpeg` ~6%) for
+  1080p60 with D3D11VA. See `docs/benchmarks.md`.
 - Memory is split by content kind (measured, see `docs/benchmarks.md`): a still
   image is handed to the OS desktop wallpaper (`set_desktop_wallpaper`, ADR-0007)
-  with no GPU device at all, so RSS is ~56 MB with 0 MB of process GPU memory and
-  NFR-4 is met. Painting the image into our window does not work on Windows 11
-  24H2: the desktop wallpaper is composed above GDI child windows.
-  A video needs the GPU: ~413 MB RSS because the GPU driver maps ~261 MB into
-  the process the moment a device exists, before any of our textures. Stable
-  over time (no per-frame leak). NFR-4 is therefore not met for video on the
-  AMD integrated-GPU test machine; a plain wgpu window costs 244 MB there.
+  with no GPU device at all, so NFR-4 is met. Painting the image into our window
+  does not work on Windows 11 24H2: the desktop wallpaper is composed above GDI
+  child windows. Video on the native D3D11 texture path meets NFR-4 by private
+  working set: official 10-minute bench median 61.6 MB / peak 97.4 MB. Resident
+  working set is higher because the GPU driver maps shared memory into the
+  process when a device exists (NFR-4b reports it for information).
 - The zero-copy path assumes one subresource per frame: D3D12VA texture-array
   mode (`AV_D3D12VA_FRAME_FLAG_TEXTURE_ARRAY`) is not handled yet.
 

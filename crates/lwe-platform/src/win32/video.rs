@@ -22,9 +22,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL,
@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-use crate::{PlatformError, VideoNv12Frame};
+use crate::{PlatformError, VideoNv12Frame, VideoTextureFrame};
 
 struct D3D11Context {
     device: ID3D11Device,
@@ -56,6 +56,11 @@ struct SurfacePresenter {
     input_view: Option<ID3D11VideoProcessorInputView>,
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     processor: Option<ID3D11VideoProcessor>,
+    view_texture: Option<ID3D11Texture2D>,
+    /// Whether the input view was built for the vendored CPU staging texture.
+    /// Texture frames install a decoder view instead, so the CPU path must
+    /// not reuse that view when sizes happen to match.
+    cpu_input_ready: bool,
 }
 
 /// Lazily initialized D3D11 video presenter shared across Win32 surfaces.
@@ -81,23 +86,20 @@ impl Win32VideoPresenter {
         }
     }
 
-    /// Release swapchains and the D3D11 device when `surface` is `None` or the
-    /// last surface is removed.
+    /// Release the swapchain, views, and processor for `surface` (or all
+    /// surfaces when `None`). The D3D11 device and its immediate context stay
+    /// alive for the life of the daemon: `D3D11CreateDevice` leaks one Thread
+    /// handle per call on this Windows/AMD setup (reproduced with a 50-iteration
+    /// create/release loop), so recreating the device on every pause/resume or
+    /// wallpaper switch leaked one handle per cycle. Keeping one device means
+    /// the leak is a single handle per process instead of unbounded growth.
     pub(super) fn release(&mut self, surface: Option<u64>) {
         match surface {
             Some(id) => {
                 self.surfaces.remove(&id);
-                if self.surfaces.is_empty() && self.d3d.take().is_some() {
-                    tracing::info!("released D3D11 video presenter; no video surface active");
-                }
             }
             None => {
-                let had_d3d = self.d3d.is_some();
                 self.surfaces.clear();
-                self.d3d = None;
-                if had_d3d {
-                    tracing::info!("released D3D11 video presenter");
-                }
             }
         }
     }
@@ -112,10 +114,13 @@ impl Win32VideoPresenter {
         if surface.output_size == size {
             return;
         }
-        // Drop the output view before resizing swapchain buffers.
+        // Drop the output and input views before resizing swapchain buffers.
         surface.output_view = None;
+        surface.input_view = None;
         surface.enumerator = None;
         surface.processor = None;
+        surface.view_texture = None;
+        surface.cpu_input_ready = false;
         // SAFETY: `output_view` was just dropped so no outstanding references to
         // back buffers remain; `size` is non-zero.
         let res = unsafe {
@@ -134,6 +139,19 @@ impl Win32VideoPresenter {
         }
     }
 
+    pub(super) fn device_ptr(&mut self) -> Option<isize> {
+        if self.d3d.is_none() {
+            match create_d3d11_context() {
+                Ok(ctx) => self.d3d = Some(ctx),
+                Err(e) => {
+                    tracing::warn!(%e, "failed to create D3D11 context for native video decode");
+                    return None;
+                }
+            }
+        }
+        self.d3d.as_ref().map(|d3d| d3d.device.as_raw() as isize)
+    }
+
     pub(super) fn present(
         &mut self,
         surface_id: u64,
@@ -144,13 +162,101 @@ impl Win32VideoPresenter {
         if output_size.0 == 0 || output_size.1 == 0 || frame.width == 0 || frame.height == 0 {
             return Ok(());
         }
+        let (w, h, fit) = (frame.width, frame.height, frame.fit);
+        self.open_surface(surface_id, hwnd, output_size)?;
+        let d3d = self
+            .d3d
+            .as_ref()
+            .ok_or_else(|| PlatformError::Other("D3D11 video context missing".to_owned()))?;
+        let surface = self.surfaces.get_mut(&surface_id).ok_or_else(|| {
+            PlatformError::Other("D3D11 swapchain missing after resize".to_owned())
+        })?;
+        surface.input_size = (w, h);
+        ensure_input_resources(d3d, surface, (w, h))?;
+        ensure_processor_and_output(d3d, surface)?;
+        let input_view = surface
+            .input_view
+            .clone()
+            .ok_or_else(|| PlatformError::Other("D3D11 video input view missing".to_owned()))?;
+        upload_nv12(d3d, surface, &frame)?;
+        blt_and_present(d3d, surface, &input_view, (w, h), fit)
+    }
+
+    pub(super) fn present_texture(
+        &mut self,
+        surface_id: u64,
+        hwnd: HWND,
+        output_size: (u32, u32),
+        frame: VideoTextureFrame,
+    ) -> Result<(), PlatformError> {
+        if output_size.0 == 0
+            || output_size.1 == 0
+            || frame.width == 0
+            || frame.height == 0
+            || frame.texture_ptr == 0
+        {
+            return Ok(());
+        }
+        let (w, h, fit) = (frame.width, frame.height, frame.fit);
+        self.open_surface(surface_id, hwnd, output_size)?;
+        let d3d = self
+            .d3d
+            .as_ref()
+            .ok_or_else(|| PlatformError::Other("D3D11 video context missing".to_owned()))?;
+        let surface = self.surfaces.get_mut(&surface_id).ok_or_else(|| {
+            PlatformError::Other("D3D11 swapchain missing after resize".to_owned())
+        })?;
+        let size_changed = surface.input_size != (w, h);
+        surface.input_size = (w, h);
+        // Drop the vendored staging textures: this frame comes from the
+        // decoder pool on this same device, not from upload_nv12. Keep the
+        // enumerator/processor/output view when only the input size changed
+        // is handled by ensure_processor_for_texture guards; here we always
+        // install a fresh decoder input view below.
+        surface.input_view = None;
+        surface.input_tex = None;
+        surface.staging_tex = None;
+        surface.cpu_input_ready = false;
+        if size_changed {
+            surface.enumerator = None;
+            surface.processor = None;
+            surface.output_view = None;
+        }
+        // SAFETY: `frame.texture_ptr` is an AddRef'd ID3D11Texture2D* on this
+        // device; borrowed to build an owning clone for the input view.
+        let tex_raw = frame.texture_ptr as *mut std::ffi::c_void;
+        let tex = unsafe { <ID3D11Texture2D as Interface>::from_raw_borrowed(&tex_raw) }
+            .ok_or_else(|| PlatformError::Other("null decoder texture".to_owned()))?;
+        surface.view_texture = Some(tex.clone());
+        ensure_processor_for_texture(d3d, surface, frame.array_slice)?;
+        let input_view = surface
+            .input_view
+            .clone()
+            .ok_or_else(|| PlatformError::Other("D3D11 video input view missing".to_owned()))?;
+        // The blit is queued on the video context; once it returns, this
+        // thread owns no further use of the decoder texture. Drop our input
+        // view and clone now instead of holding them until the next frame:
+        // holding them kept a view on a pool texture the decode worker may
+        // already have returned to FFmpeg (see HELD_TEXTURE_FRAMES in
+        // lwe-media). The swapchain already copied the result at Present.
+        let result = blt_and_present(d3d, surface, &input_view, (w, h), fit);
+        surface.input_view = None;
+        surface.view_texture = None;
+        result
+    }
+
+    fn open_surface(
+        &mut self,
+        surface_id: u64,
+        hwnd: HWND,
+        output_size: (u32, u32),
+    ) -> Result<(), PlatformError> {
         if self.d3d.is_none() {
             self.d3d = Some(create_d3d11_context()?);
         }
         let d3d = self.d3d.as_ref().ok_or_else(|| {
             PlatformError::Other("D3D11 video context missing after initialization".to_owned())
         })?;
-
         if let std::collections::hash_map::Entry::Vacant(slot) = self.surfaces.entry(surface_id) {
             let swapchain = create_swapchain(&d3d.factory, &d3d.device, hwnd, output_size)?;
             slot.insert(SurfacePresenter {
@@ -163,25 +269,12 @@ impl Win32VideoPresenter {
                 input_view: None,
                 enumerator: None,
                 processor: None,
+                view_texture: None,
+                cpu_input_ready: false,
             });
         } else {
             self.resize(surface_id, output_size);
         }
-
-        let d3d = self
-            .d3d
-            .as_ref()
-            .ok_or_else(|| PlatformError::Other("D3D11 video context missing".to_owned()))?;
-        let surface = self.surfaces.get_mut(&surface_id).ok_or_else(|| {
-            PlatformError::Other("D3D11 swapchain missing after resize".to_owned())
-        })?;
-
-        ensure_input_resources(d3d, surface, (frame.width, frame.height))?;
-        ensure_processor_and_output(d3d, surface)?;
-
-        upload_nv12(d3d, surface, &frame)?;
-        blt_and_present(d3d, surface, &frame)?;
-
         Ok(())
     }
 }
@@ -217,6 +310,24 @@ fn create_d3d11_context() -> Result<D3D11Context, PlatformError> {
         .ok_or_else(|| PlatformError::Other("D3D11CreateDevice returned no device".to_owned()))?;
     let context = context
         .ok_or_else(|| PlatformError::Other("D3D11CreateDevice returned no context".to_owned()))?;
+
+    // The decode worker (FFmpeg D3D11VA) and the render thread share this
+    // device and its immediate context. D3D11 contexts are not free-threaded:
+    // concurrent calls (decoder submit vs. video-processor blit) race inside
+    // the driver and crashed amdxx64.dll. Turn on the runtime's own
+    // serialization, which covers every D3D11 immediate/video context call
+    // from any thread on this device.
+    if let Ok(multithread) = context.cast::<ID3D11Multithread>() {
+        // SAFETY: `multithread` is a live interface on `context`; the call
+        // only enables the runtime lock. `SetMultithreadProtected` returns
+        // the previous state.
+        let previous = unsafe { multithread.SetMultithreadProtected(true) };
+        if !previous.as_bool() {
+            tracing::info!("enabled D3D11 multithread protection for shared video device");
+        }
+    } else {
+        tracing::warn!("D3D11 multithread interface unavailable; shared device calls are unsafe");
+    }
 
     let video_device: ID3D11VideoDevice = device
         .cast()
@@ -281,14 +392,16 @@ fn ensure_input_resources(
     surface: &mut SurfacePresenter,
     input_size: (u32, u32),
 ) -> Result<(), PlatformError> {
-    if surface.input_size == input_size && surface.input_view.is_some() {
+    if surface.cpu_input_ready && surface.input_size == input_size && surface.input_view.is_some() {
         return Ok(());
     }
     surface.input_view = None;
     surface.input_tex = None;
     surface.staging_tex = None;
+    surface.view_texture = None;
     surface.enumerator = None;
     surface.processor = None;
+    surface.cpu_input_ready = false;
 
     let staging_desc = D3D11_TEXTURE2D_DESC {
         Width: input_size.0,
@@ -332,6 +445,7 @@ fn ensure_input_resources(
     surface.staging_tex = staging_tex;
     surface.input_tex = Some(input_tex);
     surface.input_size = input_size;
+    surface.cpu_input_ready = true;
     Ok(())
 }
 
@@ -426,6 +540,110 @@ fn ensure_processor_and_output(
     Ok(())
 }
 
+fn ensure_output_view(
+    d3d: &D3D11Context,
+    surface: &mut SurfacePresenter,
+) -> Result<(), PlatformError> {
+    if surface.output_view.is_none() {
+        let enumerator = surface
+            .enumerator
+            .as_ref()
+            .ok_or_else(|| PlatformError::Other("D3D11 video enumerator missing".to_owned()))?;
+        // SAFETY: swapchain buffer 0 is a valid `ID3D11Texture2D`.
+        let back_buffer: ID3D11Texture2D = unsafe { surface.swapchain.GetBuffer(0) }
+            .map_err(|e| PlatformError::Other(format!("getting DXGI back buffer: {e}")))?;
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut output_view = None;
+        // SAFETY: `back_buffer`, `enumerator`, and `out_desc` are valid live objects.
+        unsafe {
+            d3d.video_device.CreateVideoProcessorOutputView(
+                &back_buffer,
+                enumerator,
+                &out_desc,
+                Some(&mut output_view),
+            )
+        }
+        .map_err(|e| PlatformError::Other(format!("creating D3D11 video output view: {e}")))?;
+        surface.output_view = output_view;
+    }
+    Ok(())
+}
+
+fn ensure_processor_for_texture(
+    d3d: &D3D11Context,
+    surface: &mut SurfacePresenter,
+    array_slice: u32,
+) -> Result<(), PlatformError> {
+    if surface.enumerator.is_none() || surface.processor.is_none() {
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: surface.input_size.0,
+            InputHeight: surface.input_size.1,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: surface.output_size.0,
+            OutputHeight: surface.output_size.1,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        // SAFETY: `content_desc` is a valid stack struct.
+        let enumerator = unsafe {
+            d3d.video_device
+                .CreateVideoProcessorEnumerator(&content_desc)
+        }
+        .map_err(|e| {
+            PlatformError::Other(format!("creating D3D11 video processor enumerator: {e}"))
+        })?;
+        // SAFETY: `enumerator` is valid and rate conversion index 0 always exists.
+        let processor = unsafe { d3d.video_device.CreateVideoProcessor(&enumerator, 0) }
+            .map_err(|e| PlatformError::Other(format!("creating D3D11 video processor: {e}")))?;
+        surface.enumerator = Some(enumerator);
+        surface.processor = Some(processor);
+    }
+    ensure_output_view(d3d, surface)?;
+    // The input view is recreated per frame: the decoder texture and its
+    // array slice change every frame.
+    let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: 0,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                MipSlice: 0,
+                ArraySlice: array_slice,
+            },
+        },
+    };
+    let texture = surface
+        .view_texture
+        .as_ref()
+        .ok_or_else(|| PlatformError::Other("D3D11 decoder texture missing".to_owned()))?;
+    let enumerator = surface
+        .enumerator
+        .as_ref()
+        .ok_or_else(|| PlatformError::Other("D3D11 video enumerator missing".to_owned()))?;
+    let mut input_view = None;
+    // SAFETY: `texture` and `enumerator` are live objects above.
+    unsafe {
+        d3d.video_device.CreateVideoProcessorInputView(
+            texture,
+            enumerator,
+            &view_desc,
+            Some(&mut input_view),
+        )
+    }
+    .map_err(|e| PlatformError::Other(format!("creating D3D11 video input view: {e}")))?;
+    surface.input_view = input_view;
+    Ok(())
+}
+
 fn upload_nv12(
     d3d: &D3D11Context,
     surface: &SurfacePresenter,
@@ -490,23 +708,20 @@ fn upload_nv12(
 fn blt_and_present(
     d3d: &D3D11Context,
     surface: &SurfacePresenter,
-    frame: &VideoNv12Frame<'_>,
+    input_view: &ID3D11VideoProcessorInputView,
+    frame_size: (u32, u32),
+    fit: Fit,
 ) -> Result<(), PlatformError> {
     let processor = surface
         .processor
         .as_ref()
         .ok_or_else(|| PlatformError::Other("D3D11 video processor missing".to_owned()))?;
-    let input_view = surface
-        .input_view
-        .as_ref()
-        .ok_or_else(|| PlatformError::Other("D3D11 video input view missing".to_owned()))?;
     let output_view = surface
         .output_view
         .as_ref()
         .ok_or_else(|| PlatformError::Other("D3D11 video output view missing".to_owned()))?;
 
-    let (src_rect, dst_rect) =
-        fit_rects((frame.width, frame.height), surface.output_size, frame.fit);
+    let (src_rect, dst_rect) = fit_rects(frame_size, surface.output_size, fit);
     let target_rect = RECT {
         left: 0,
         top: 0,
@@ -524,7 +739,7 @@ fn blt_and_present(
         },
     };
     let color_space = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-        _bitfield: if frame.height >= 720 { 1 << 2 } else { 0 },
+        _bitfield: if frame_size.1 >= 720 { 1 << 2 } else { 0 },
     };
     let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
         Enable: true.into(),
@@ -555,6 +770,20 @@ fn blt_and_present(
             std::mem::ManuallyDrop::new(streams[0].pInputSurface.take().unwrap()),
         ));
     }
+    // Presentation interval 1 waits for vsync; a wallpaper does not need the
+    // extra latency of interval 0 tearing rules, and vsync keeps the blit
+    // offscreen cost honest. A device-lost error here must fail the frame so
+    // the daemon falls back or recreates the surface.
+    // SAFETY: `surface.swapchain` is a valid DXGI swapchain; an interval of
+    // 1 with no flags is a well-formed present request.
+    let present_hr = unsafe {
+        surface
+            .swapchain
+            .Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0))
+    };
+    present_hr
+        .ok()
+        .map_err(|e| PlatformError::Other(format!("DXGI Present failed: {e}")))?;
     Ok(())
 }
 

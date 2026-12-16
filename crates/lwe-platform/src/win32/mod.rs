@@ -449,6 +449,7 @@ impl DisplayBackend for Win32Backend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
             multi_monitor: true,
+            native_video_presenter: true,
             shell_restart_events: true,
             ..BackendCapabilities::default()
         }
@@ -523,6 +524,29 @@ impl DisplayBackend for Win32Backend {
         );
         self.video_presenter
             .present(surface.0, window.hwnd, output_size, frame)?;
+        Ok(true)
+    }
+
+    fn native_video_device(&mut self) -> Option<isize> {
+        self.video_presenter.device_ptr()
+    }
+
+    fn present_video_texture(
+        &mut self,
+        surface: SurfaceHandle,
+        frame: crate::VideoTextureFrame,
+    ) -> Result<bool, PlatformError> {
+        let window = self
+            .surfaces
+            .get(&surface)
+            .ok_or(PlatformError::UnknownSurface(surface))?;
+        let rect = self.rects.get(&window.monitor).copied().unwrap_or_default();
+        let output_size = (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        );
+        self.video_presenter
+            .present_texture(surface.0, window.hwnd, output_size, frame)?;
         Ok(true)
     }
 

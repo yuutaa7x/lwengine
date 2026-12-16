@@ -55,6 +55,33 @@ pub struct SharedFrame {
     pub resource_ptr: isize,
 }
 
+/// A hardware-decoded frame still in a GPU texture on the presenter's
+/// device (ID3D11Texture2D* on Windows, AddRef'd). No CPU copy was made.
+/// Dropped via Release on Windows; presenter clone keeps it alive for blt.
+#[derive(Debug)]
+pub struct TextureFrame {
+    pub width: u32,
+    pub height: u32,
+    pub texture_ptr: isize,
+    pub array_slice: u32,
+}
+
+#[cfg(all(windows, feature = "video-ffmpeg"))]
+impl Drop for TextureFrame {
+    fn drop(&mut self) {
+        if self.texture_ptr != 0 {
+            // SAFETY: texture_ptr is an AddRef'd ID3D11Texture2D*; Release is vtable index 2.
+            unsafe {
+                let raw = self.texture_ptr as *mut std::ffi::c_void;
+                let vtable = *(raw as *mut *mut usize);
+                let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                    std::mem::transmute(vtable.add(2).read());
+                release(raw);
+            }
+        }
+    }
+}
+
 /// Hardware decoder the caller allows us to try.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HwAccel {

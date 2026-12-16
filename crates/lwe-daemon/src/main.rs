@@ -4,6 +4,8 @@
 //!
 //! * the tokio runtime runs the IPC control plane and config edits;
 //! * a loader thread decodes wallpapers;
+//! * a library thread watches the configured folders and refreshes the
+//!   cached media index;
 //! * a render thread owns the platform backend and the GPU renderer.
 //!
 //! The daemon never blocks the render thread on IPC, decode, or disk I/O
@@ -25,17 +27,11 @@ use lwe_core::monitor::MonitorId;
 use lwe_core::paths::ProjectPaths;
 use lwe_core::resolve::resolve_locator;
 use lwe_core::{VERSION, logging};
+use lwe_media::library::{self, LibraryEvent, LibraryWatcher};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, error, info, warn};
 
 use crate::render::{Command as RenderCommand, LoadJob, Snapshot};
-
-/// Video extensions counted by `lwe library scan` (FR-2.2).
-const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm"];
-
-/// Guard rails so one huge or deeply nested folder cannot stall the daemon.
-const MAX_SCAN_DEPTH: usize = 16;
-const MAX_SCAN_ENTRIES: usize = 100_000;
 
 #[derive(Debug, Parser)]
 #[command(name = "lwed", version, about = "LWEngine background daemon")]
@@ -68,8 +64,19 @@ struct Args {
 struct AppState {
     started: Instant,
     config_path: PathBuf,
+    cache_dir: PathBuf,
     snapshot: Arc<Mutex<Snapshot>>,
     commands: std_mpsc::Sender<RenderCommand>,
+    watch: std_mpsc::Sender<WatchControl>,
+}
+
+/// Folder-list updates for the library bridge thread (FR-1.3).
+#[derive(Debug)]
+enum WatchControl {
+    /// Replace the watched folders, restart the watcher, rebuild the index.
+    SetFolders(Vec<PathBuf>),
+    /// Exit the bridge thread and stop the watcher (clean shutdown, INV-11).
+    Stop,
 }
 
 fn main() {
@@ -170,6 +177,7 @@ async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
     }
 
     let snapshot = Arc::new(Mutex::new(Snapshot::default()));
+    let initial_folders = config.general.library.clone();
 
     let (command_tx, command_rx) = std_mpsc::channel::<RenderCommand>();
     let (load_tx, load_rx) = std_mpsc::channel::<LoadJob>();
@@ -200,11 +208,16 @@ async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
             .context("spawning the render thread")?
     };
 
+    let (watch_tx, watch_handle) = spawn_library_watch(paths.cache_dir().clone(), initial_folders)
+        .context("spawning the library watcher thread")?;
+
     let state = Arc::new(AppState {
         started: Instant::now(),
         config_path,
+        cache_dir: paths.cache_dir().clone(),
         snapshot,
         commands: command_tx.clone(),
+        watch: watch_tx,
     });
 
     let mut listener = ipc::transport::bind().context("binding the IPC listener")?;
@@ -235,6 +248,10 @@ async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
         }
     }
 
+    let _ = state.watch.send(WatchControl::Stop);
+    if watch_handle.join().is_err() {
+        warn!("library watcher thread panicked during shutdown");
+    }
     let _ = command_tx.send(RenderCommand::Shutdown);
     if render_handle.join().is_err() {
         warn!("render thread panicked during shutdown");
@@ -335,7 +352,9 @@ async fn dispatch(state: &AppState, request: &Request) -> Response {
         }
         Command::Reload => match Config::load_or_default(&state.config_path) {
             Ok(config) => {
+                let folders = config.general.library.clone();
                 let _ = state.commands.send(RenderCommand::Config(Box::new(config)));
+                let _ = state.watch.send(WatchControl::SetFolders(folders));
                 Payload::Ack {
                     message: "config reloaded".to_owned(),
                 }
@@ -488,7 +507,9 @@ fn library_add(state: &AppState, raw: &str) -> Result<String, String> {
     config
         .save(&state.config_path)
         .map_err(|error| error.to_string())?;
+    let folders = config.general.library.clone();
     let _ = state.commands.send(RenderCommand::Config(Box::new(config)));
+    let _ = state.watch.send(WatchControl::SetFolders(folders));
     Ok(format!("added `{}` to the library", path.display()))
 }
 
@@ -508,98 +529,135 @@ fn library_remove(state: &AppState, raw: &str) -> Result<String, String> {
     config
         .save(&state.config_path)
         .map_err(|error| error.to_string())?;
+    let folders = config.general.library.clone();
     let _ = state.commands.send(RenderCommand::Config(Box::new(config)));
+    let _ = state.watch.send(WatchControl::SetFolders(folders));
     Ok(format!("removed `{}` from the library", path.display()))
 }
 
-/// Walk every library folder off the async threads (INV-5).
+/// Count media per folder from a fresh index, off the async threads (INV-5).
+///
+/// The walk itself lives in `lwe-media` ([`library::build_index`]); the index
+/// is also saved to the cache so a later start can reuse it.
 async fn library_scan(
     state: &AppState,
 ) -> Result<(Vec<LibraryFolder>, usize, Vec<String>), String> {
     let config = Config::load_or_default(&state.config_path).map_err(|error| error.to_string())?;
     let folders = config.general.library.clone();
-    tokio::task::spawn_blocking(move || scan_folders(&folders))
+    let index_file = library::index_path(&state.cache_dir);
+    tokio::task::spawn_blocking(move || scan_with_index(&folders, &index_file))
         .await
         .map_err(|error| format!("library scan did not finish: {error}"))
 }
 
-fn scan_folders(folders: &[PathBuf]) -> (Vec<LibraryFolder>, usize, Vec<String>) {
+fn scan_with_index(
+    folders: &[PathBuf],
+    index_file: &Path,
+) -> (Vec<LibraryFolder>, usize, Vec<String>) {
+    let index = library::build_index(folders);
+    if let Err(error) = library::save(&index, index_file) {
+        warn!(%error, "saving the library index after scan failed");
+    }
+
     let mut entries = Vec::with_capacity(folders.len());
     let mut errors = Vec::new();
     let mut total = 0usize;
     for folder in folders {
-        let (files, exists) = match scan_folder(folder) {
-            Ok(files) => (files, true),
-            Err(error) => {
-                errors.push(error);
-                (0, folder.is_dir())
-            }
-        };
+        if !folder.is_dir() {
+            errors.push(format!("folder `{}` does not exist", folder.display()));
+            entries.push(LibraryFolder {
+                path: folder.display().to_string(),
+                exists: false,
+                files: Some(0),
+            });
+            continue;
+        }
+        let files = index
+            .entries
+            .iter()
+            .filter(|entry| entry.path.starts_with(folder))
+            .count();
         total += files;
         entries.push(LibraryFolder {
             path: folder.display().to_string(),
-            exists,
+            exists: true,
             files: Some(files),
         });
     }
     (entries, total, errors)
 }
 
-/// Count supported media files below `root`, skipping symlinks (cycle safety).
-fn scan_folder(root: &Path) -> Result<usize, String> {
-    if !root.is_dir() {
-        return Err(format!("folder `{}` does not exist", root.display()));
-    }
+/// Spawn the bridge thread that owns the watcher and the cached index.
+///
+/// The thread rebuilds and saves `library.json` on start, whenever the
+/// folder list changes, and whenever the watcher reports a change — all off
+/// the render and IPC threads (INV-5). Watcher failures only degrade to
+/// manual scans (the pattern documented in `lwe-media::library`).
+fn spawn_library_watch(
+    cache_dir: PathBuf,
+    initial_folders: Vec<PathBuf>,
+) -> anyhow::Result<(std_mpsc::Sender<WatchControl>, std::thread::JoinHandle<()>)> {
+    let (control_tx, control_rx) = std_mpsc::channel::<WatchControl>();
+    let (event_tx, event_rx) = std_mpsc::channel::<LibraryEvent>();
+    let handle = std::thread::Builder::new()
+        .name("lwe-library".to_owned())
+        .spawn(move || {
+            let index_file = library::index_path(&cache_dir);
+            let mut folders = initial_folders;
+            let mut watcher = start_watcher(&folders, &event_tx);
+            rebuild_index(&folders, &index_file);
 
-    let mut files = 0usize;
-    let mut seen = 0usize;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
-    'walk: while let Some((dir, depth)) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(error) if depth == 0 => {
-                return Err(format!("reading `{}`: {error}", dir.display()));
-            }
-            // One unreadable subfolder must not abort the whole scan.
-            Err(_) => continue,
-        };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > MAX_SCAN_ENTRIES {
-                tracing::warn!(
-                    root = %root.display(),
-                    limit = MAX_SCAN_ENTRIES,
-                    "library scan truncated"
-                );
-                break 'walk;
-            }
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if file_type.is_symlink() {
-                continue;
-            }
-            if file_type.is_dir() {
-                if depth < MAX_SCAN_DEPTH {
-                    stack.push((entry.path(), depth + 1));
+            loop {
+                match control_rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(WatchControl::SetFolders(new_folders)) => {
+                        folders = new_folders;
+                        drop(watcher.take());
+                        watcher = start_watcher(&folders, &event_tx);
+                        rebuild_index(&folders, &index_file);
+                    }
+                    Ok(WatchControl::Stop) => break,
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                        let mut changed = false;
+                        while let Ok(event) = event_rx.try_recv() {
+                            if matches!(event, LibraryEvent::Changed { .. }) {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            rebuild_index(&folders, &index_file);
+                        }
+                    }
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                continue;
             }
-            if is_media_file(&entry.path()) {
-                files += 1;
-            }
-        }
-    }
-    Ok(files)
+            drop(watcher);
+        })
+        .context("spawning the library bridge thread")?;
+    Ok((control_tx, handle))
 }
 
-fn is_media_file(path: &Path) -> bool {
-    let Some(extension) = path.extension().and_then(std::ffi::OsStr::to_str) else {
-        return false;
-    };
-    let extension = extension.to_ascii_lowercase();
-    lwe_media::image::SUPPORTED_EXTENSIONS.contains(&extension.as_str())
-        || VIDEO_EXTENSIONS.contains(&extension.as_str())
+fn start_watcher(
+    folders: &[PathBuf],
+    events: &std_mpsc::Sender<LibraryEvent>,
+) -> Option<LibraryWatcher> {
+    if folders.is_empty() {
+        return None;
+    }
+    match LibraryWatcher::start(folders.to_vec(), events.clone()) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            warn!(%error, "library watcher unavailable; refreshing on scan only");
+            None
+        }
+    }
+}
+
+fn rebuild_index(folders: &[PathBuf], index_file: &Path) {
+    let index = library::build_index(folders);
+    match library::save(&index, index_file) {
+        Ok(()) => debug!(entries = index.entries.len(), "library index rebuilt"),
+        Err(error) => warn!(%error, "saving the library index failed"),
+    }
 }
 
 fn existing_folder(raw: &str) -> Result<PathBuf, String> {
@@ -682,11 +740,19 @@ mod tests {
 
     fn test_state(config_path: PathBuf) -> Arc<AppState> {
         let (commands, _receiver) = std_mpsc::channel();
+        let cache_dir = config_path
+            .parent()
+            .map(|parent| parent.join("cache"))
+            .unwrap_or_else(|| PathBuf::from("cache"));
+        let (watch, _thread) = spawn_library_watch(cache_dir.clone(), Vec::new())
+            .expect("must spawn the library bridge thread");
         Arc::new(AppState {
             started: Instant::now(),
             config_path,
+            cache_dir,
             snapshot: Arc::new(Mutex::new(Snapshot::default())),
             commands,
+            watch,
         })
     }
 
@@ -856,10 +922,12 @@ mod tests {
 
     #[test]
     fn media_detection_ignores_unknown_extensions() {
-        assert!(is_media_file(Path::new("a.PNG")));
-        assert!(is_media_file(Path::new("a.mov")));
-        assert!(!is_media_file(Path::new("a.txt")));
-        assert!(!is_media_file(Path::new("no-extension")));
+        use lwe_media::library::{MediaKind, media_kind};
+
+        assert_eq!(media_kind(Path::new("a.PNG")), Some(MediaKind::Image));
+        assert_eq!(media_kind(Path::new("a.mov")), Some(MediaKind::Video));
+        assert_eq!(media_kind(Path::new("a.txt")), None);
+        assert_eq!(media_kind(Path::new("no-extension")), None);
     }
 
     #[test]

@@ -35,8 +35,21 @@ Add an optional native video presentation path on `DisplayBackend`:
   frames; if `Ok(true)`, it avoids creating a `wgpu::Device` altogether (and
   drops any idle `wgpu::Device` if one existed). WGSL shaders and `SharedFrame`
   (D3D12VA zero-copy) continue to use `lwe-render` (`wgpu`) as before.
+- The D3D11 texture path shares one `ID3D11Device` between the decode worker
+  (FFmpeg D3D11VA) and the presenter (video processor blit on the render
+  thread). `Win32VideoPresenter` enables
+  `ID3D11Multithread::SetMultithreadProtected(true)` on that device so the
+  runtime serializes immediate/video context calls; without it the driver
+  crashed (`amdxx64.dll`, `0xC0000005`). At EOF the texture decoder seeks the
+  same stream back to the start instead of closing and reopening its D3D11
+  device context.
 - On `destroy_surface` / `SetPaused(true)` / `clear`, the backend releases its
-  D3D11 video presenter / swapchain resources cleanly (INV-11).
+  D3D11 swapchains, views, and processors cleanly (INV-11). The `ID3D11Device`
+  and its context stay alive for the daemon lifetime: `D3D11CreateDevice`
+  leaks one Thread handle per call on the test machine (reproduced with a
+  50-iteration create/release loop), so recreating it per pause/resume or
+  wallpaper switch leaked one handle per cycle. One device keeps that fixed
+  cost instead of unbounded growth (30-cycle switch QA in `docs/manual-qa.md`).
 
 ## Consequences
 

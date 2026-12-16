@@ -240,10 +240,27 @@ pub struct VideoNv12Frame<'a> {
     pub fit: lwe_core::config::Fit,
 }
 
+/// One hardware-decoded video frame that still lives in a GPU texture.
+///
+/// `texture_ptr` is an opaque native texture pointer (an `ID3D11Texture2D*`
+/// on Windows) created on the device returned by
+/// [`DisplayBackend::native_video_device`]. The caller keeps the texture
+/// alive until the frame is dropped. `array_slice` selects the element of
+/// the texture array that holds this frame (0 for a plain texture).
+pub struct VideoTextureFrame {
+    pub texture_ptr: isize,
+    pub array_slice: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fit: lwe_core::config::Fit,
+}
+
 /// What a backend can actually do. Policy degrades when a capability is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BackendCapabilities {
     pub multi_monitor: bool,
+    /// Native NV12 video presentation without a wgpu device (ADR-0009).
+    pub native_video_presenter: bool,
     pub occlusion_events: bool,
     pub session_events: bool,
     pub fullscreen_detection: bool,
@@ -304,6 +321,27 @@ pub trait DisplayBackend: Send + fmt::Debug {
         &mut self,
         surface: SurfaceHandle,
         frame: VideoNv12Frame<'_>,
+    ) -> Result<bool, PlatformError> {
+        let _ = (surface, frame);
+        Ok(false)
+    }
+
+    /// Opaque native video device for hardware decode on this backend
+    /// (an `ID3D11Device*` on Win32), or `None` when the backend has no
+    /// native video presenter. Frames decoded on this device can be shown
+    /// with [`Self::present_video_texture`] without touching the CPU.
+    fn native_video_device(&mut self) -> Option<isize> {
+        None
+    }
+
+    /// Present a hardware-decoded GPU texture frame to `surface` (ADR-0009).
+    ///
+    /// Returns `Ok(false)` when the backend cannot present textures; the
+    /// daemon then falls back to its CPU NV12 path.
+    fn present_video_texture(
+        &mut self,
+        surface: SurfaceHandle,
+        frame: VideoTextureFrame,
     ) -> Result<bool, PlatformError> {
         let _ = (surface, frame);
         Ok(false)

@@ -305,6 +305,19 @@ pub trait DisplayBackend: Send + fmt::Debug {
 
     fn capabilities(&self) -> BackendCapabilities;
 
+    /// Human-readable GPU adapter name for diagnostics, when known.
+    fn adapter_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Current power/environment facts used by the pause policy (FR-6.2–6.4).
+    ///
+    /// Backends that cannot observe a fact leave it at its default (`false` /
+    /// `None`); the policy then degrades to playing.
+    fn environment(&mut self) -> lwe_core::policy::EnvironmentState {
+        lwe_core::policy::EnvironmentState::default()
+    }
+
     /// Borrow the native window behind `surface`, so the renderer can create a
     /// GPU surface. Backends without real windows return `None`.
     fn native_window(&self, surface: SurfaceHandle) -> Option<Arc<dyn NativeWindow>> {

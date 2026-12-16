@@ -11,7 +11,7 @@ use crate::config::{Fit, WallpaperSpec};
 use crate::monitor::MonitorInfo;
 
 /// Bumped whenever the request/response shape changes incompatibly.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// A client request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,14 @@ pub enum Command {
         spec: WallpaperSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fit: Option<Fit>,
+    },
+    /// Read the effective wallpaper assignment (FR-5.1 `lwe get`).
+    ///
+    /// With `monitor` set, resolves that monitor; otherwise returns every
+    /// monitor plus the default assignment.
+    GetWallpaper {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        monitor: Option<String>,
     },
     /// Clear the assignment for one monitor (or the default section).
     ClearWallpaper {
@@ -136,6 +144,9 @@ pub enum Payload {
         /// (NFR-5). Absent until something has been shown.
         #[serde(default)]
         startup_ms: Option<f32>,
+        /// GPU adapter name for diagnostics (FR-5.4), when known.
+        #[serde(default)]
+        adapter: Option<String>,
     },
     Monitors {
         monitors: Vec<MonitorInfo>,
@@ -153,6 +164,10 @@ pub enum Payload {
     Valid {
         valid: bool,
     },
+    /// Effective wallpaper assignments (FR-5.1 `lwe get`).
+    Assignments {
+        entries: Vec<AssignmentEntry>,
+    },
     /// Library folders, as stored in `[general] library`.
     Library {
         folders: Vec<LibraryFolder>,
@@ -163,6 +178,20 @@ pub enum Payload {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         errors: Vec<String>,
     },
+}
+
+/// One effective wallpaper assignment reported by `lwe get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignmentEntry {
+    /// Monitor ID, or `None` for the `default` entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<String>,
+    /// Where the value comes from: `monitor`, `default`, or `none`.
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<WallpaperSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<Fit>,
 }
 
 /// One folder in the wallpaper library.

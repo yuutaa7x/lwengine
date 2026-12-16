@@ -169,6 +169,88 @@ mod tests {
         assert_eq!(parse_rate("garbage"), None);
     }
 
+    /// Generate a tiny synthetic clip with `ffmpeg`; returns `None` when the
+    /// ffmpeg build on PATH lacks the encoder (the caller skips loudly).
+    fn generate_clip(name: &str, encoder_args: &[&str]) -> Option<std::path::PathBuf> {
+        let path = std::env::temp_dir().join(format!(
+            "lwe-media-{}-{}-{name}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos()
+        ));
+        let mut command = std::process::Command::new(
+            std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned()),
+        );
+        command
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x48:rate=10:duration=0.3",
+            ])
+            .args(encoder_args)
+            .arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        match command.status() {
+            Ok(status) if status.success() => Some(path),
+            _ => None,
+        }
+    }
+
+    fn assert_clip_decodes(path: &std::path::Path) {
+        let info = probe(path, 0, HwAccel::Off).expect("probe must succeed");
+        assert_eq!(info.source, (64, 48));
+        assert!(info.fps > 0.0);
+        #[cfg(not(feature = "video-ffmpeg"))]
+        let decoder = VideoDecoder::open(path, &info);
+        #[cfg(feature = "video-ffmpeg")]
+        let decoder = VideoDecoder::open(path, &info, None);
+        let mut decoder = decoder.expect("decoder must open");
+        let frame = decoder
+            .next_frame()
+            .expect("decode must succeed")
+            .expect("clip must yield a frame");
+        assert!(frame.width >= 2 && frame.height >= 2);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn decodes_hevc_in_mp4_when_ffmpeg_has_libx265() {
+        let args = [
+            "-c:v",
+            "libx265",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-tag:v",
+            "hvc1",
+            "-x265-params",
+            "log-level=error",
+        ];
+        match generate_clip("hevc.mp4", &args) {
+            Some(path) => assert_clip_decodes(&path),
+            None => eprintln!("SKIPPED: HEVC test needs ffmpeg with libx265 on PATH"),
+        }
+    }
+
+    #[test]
+    fn decodes_vp9_in_webm_when_ffmpeg_has_libvpx_vp9() {
+        let args = ["-c:v", "libvpx-vp9", "-b:v", "50k", "-pix_fmt", "yuv420p"];
+        match generate_clip("vp9.webm", &args) {
+            Some(path) => assert_clip_decodes(&path),
+            None => eprintln!("SKIPPED: VP9 test needs ffmpeg with libvpx-vp9 on PATH"),
+        }
+    }
+
     #[test]
     fn missing_input_is_reported() {
         let error = probe(

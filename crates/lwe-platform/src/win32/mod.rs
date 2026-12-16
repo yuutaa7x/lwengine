@@ -27,28 +27,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use lwe_core::native::NativeWindow;
+use lwe_core::policy::EnvironmentState;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HBRUSH, HDC,
     HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    GetSystemPowerStatus, HPOWERNOTIFY, RegisterPowerSettingNotification, SYSTEM_POWER_STATUS,
+    UnregisterPowerSettingNotification,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSSessionInfoEx,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Shell::{
+    QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowExW,
-    FindWindowW, GetClassNameW, GetClientRect, GetParent, GetWindowRect, IsWindow, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassW, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetParent,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE,
-    WNDCLASS_STYLES, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetParent,
+    GetWindowRect, IsWindow, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, RegisterClassW,
+    SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WNDCLASS_STYLES,
+    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -71,6 +85,13 @@ const SHELL_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Set by the window procedure when Windows reports a display change.
 static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Set by the window procedure from `WM_POWERBROADCAST` (display on/off).
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+
+/// `GUID_CONSOLE_DISPLAY_STATE`: 0 = off, 1 = on, 2 = dimmed.
+const GUID_CONSOLE_DISPLAY_STATE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 
 /// A wallpaper window parented to the desktop shell.
 pub struct Win32Window {
@@ -170,6 +191,8 @@ pub struct Win32Backend {
     /// True after this session handed a new wallpaper to the OS, so the stale
     /// backup file is not rewritten on shutdown.
     has_painted_this_session: bool,
+    /// Power-setting notification for the display state (one per backend).
+    display_notify: Option<HPOWERNOTIFY>,
     video_presenter: video::Win32VideoPresenter,
 }
 
@@ -197,6 +220,7 @@ impl Win32Backend {
             // ours on every start.
             previous_wallpaper: stale_wallpaper(),
             has_painted_this_session: false,
+            display_notify: None,
             video_presenter: video::Win32VideoPresenter::new(),
         })
     }
@@ -359,6 +383,27 @@ impl DisplayBackend for Win32Backend {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetParent(hwnd, Some(parent));
         }
+        // Subscribe to display on/off notifications once for this backend
+        // (FR-6.3). The window procedure stores the state in `DISPLAY_OFF`.
+        if self.display_notify.is_none() {
+            // SAFETY: `hwnd` is a live window owned by this backend; the GUID
+            // outlives the call and Windows copies it.
+            match unsafe {
+                RegisterPowerSettingNotification(
+                    HANDLE(hwnd.0),
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    DEVICE_NOTIFY_WINDOW_HANDLE,
+                )
+            } {
+                Ok(handle) => {
+                    self.display_notify = Some(handle);
+                    DISPLAY_OFF.store(false, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "display power notifications unavailable");
+                }
+            }
+        }
         place_window(hwnd, parent, rect);
 
         let handle = SurfaceHandle(self.next_surface);
@@ -385,6 +430,15 @@ impl DisplayBackend for Win32Backend {
         // thread. Dropping the `Arc` before that would leave a dangling handle.
         unsafe {
             let _ = DestroyWindow(window.hwnd);
+        }
+        if self.surfaces.is_empty() {
+            if let Some(notify) = self.display_notify.take() {
+                // SAFETY: the handle came from `RegisterPowerSettingNotification`
+                // and is unregistered exactly once.
+                unsafe {
+                    let _ = UnregisterPowerSettingNotification(notify);
+                }
+            }
         }
         tracing::debug!(?surface, "destroyed wallpaper window");
         Ok(())
@@ -451,7 +505,55 @@ impl DisplayBackend for Win32Backend {
             multi_monitor: true,
             native_video_presenter: true,
             shell_restart_events: true,
+            session_events: true,
+            fullscreen_detection: true,
             ..BackendCapabilities::default()
+        }
+    }
+
+    fn adapter_name(&self) -> Option<String> {
+        // SAFETY: DXGI factory creation takes no pointers; the returned COM
+        // interface is owned locally and dropped at the end.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        // SAFETY: the factory and adapter are live COM interfaces owned here.
+        let desc = unsafe {
+            let adapter = factory.EnumAdapters1(0).ok()?;
+            adapter.GetDesc1().ok()?
+        };
+        let end = desc
+            .Description
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        (!name.trim().is_empty()).then_some(name)
+    }
+
+    fn environment(&mut self) -> EnvironmentState {
+        let fullscreen_app = matches!(
+            // SAFETY: the shell query takes no pointers and returns a state.
+            unsafe { SHQueryUserNotificationState() },
+            Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY
+        );
+        let session_locked = session_is_locked();
+
+        let battery_percent = {
+            let mut status = SYSTEM_POWER_STATUS::default();
+            // SAFETY: `status` is a live out-parameter owned by this frame.
+            match unsafe { GetSystemPowerStatus(&mut status) } {
+                Ok(()) if status.ACLineStatus == 0 && status.BatteryLifePercent != 255 => {
+                    Some(status.BatteryLifePercent)
+                }
+                _ => None,
+            }
+        };
+
+        EnvironmentState {
+            session_locked,
+            display_off: DISPLAY_OFF.load(Ordering::Relaxed),
+            fullscreen_app,
+            battery_percent,
+            manual_pause: false,
         }
     }
 
@@ -689,9 +791,11 @@ fn module_handle() -> windows::Win32::Foundation::HINSTANCE {
 
 /// Per-monitor V2 awareness so `EnumDisplayMonitors` reports physical pixels.
 ///
-/// The PRD asks for awareness in the manifest; a runtime call is equivalent for
-/// `lwed` and avoids shipping a manifest per binary. Documented in
-/// `docs/adr/0004-win32-desktop-attachment.md`.
+/// `lwed.exe` embeds the awareness in its application manifest (FR-3.3, see
+/// `crates/lwe-daemon/lwed.exe.manifest`). This runtime call stays as a
+/// fallback for binaries without the manifest (e.g. tests or renamed copies);
+/// Windows returns access denied when the manifest already set it, which is
+/// ignored below.
 fn enable_dpi_awareness() {
     // SAFETY: the call takes no pointers and is idempotent enough for our use.
     match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
@@ -725,10 +829,57 @@ unsafe extern "system" fn wndproc(
             DISPLAY_CHANGED.store(true, Ordering::Relaxed);
             LRESULT(0)
         }
+        WM_POWERBROADCAST if wparam.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            // SAFETY: lparam points at a POWERBROADCAST_SETTING followed by a
+            // 4-byte DWORD payload; we validate the GUID and length before
+            // reading the state byte.
+            unsafe {
+                let setting =
+                    lparam.0 as *const windows::Win32::System::Power::POWERBROADCAST_SETTING;
+                if !setting.is_null()
+                    && (*setting).PowerSetting == GUID_CONSOLE_DISPLAY_STATE
+                    && (*setting).DataLength >= 4
+                {
+                    let state = (*setting).Data.as_ptr().read();
+                    DISPLAY_OFF.store(state == 0, Ordering::Relaxed);
+                }
+            }
+            LRESULT(1)
+        }
 
         // SAFETY: forwarding an unhandled message with the original arguments.
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+/// True when the current WTS session reports the locked state (FR-6.3).
+fn session_is_locked() -> bool {
+    let mut buffer = windows::core::PWSTR::null();
+    let mut bytes = 0u32;
+    // SAFETY: out pointers are valid for the duration of the call; when it
+    // succeeds, `buffer` is a WTS-allocated block freed below.
+    let ok = unsafe {
+        WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        )
+    };
+    if ok.is_err() || buffer.is_null() || (bytes as usize) < std::mem::size_of::<WTSINFOEXW>() {
+        return false;
+    }
+    // SAFETY: the buffer holds a WTSINFOEXW (the API wrote at least its size).
+    let locked = unsafe {
+        let info = &*(buffer.0 as *const WTSINFOEXW);
+        info.Level == 1 && info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK
+    };
+    // SAFETY: `buffer` was allocated by WTSQuerySessionInformationW.
+    unsafe {
+        WTSFreeMemory(buffer.0 as *mut c_void);
+    }
+    locked
 }
 
 fn pump_messages() {

@@ -22,10 +22,11 @@ use std::time::Instant;
 use anyhow::Context as _;
 use clap::Parser;
 use lwe_core::config::{Config, ConfigError, WallpaperSource};
-use lwe_core::ipc::{self, Command, LibraryFolder, Payload, Request, Response};
+use lwe_core::ipc::{self, AssignmentEntry, Command, LibraryFolder, Payload, Request, Response};
 use lwe_core::monitor::MonitorId;
 use lwe_core::paths::ProjectPaths;
 use lwe_core::resolve::resolve_locator;
+use lwe_core::supervisor::RestartPolicy;
 use lwe_core::{VERSION, logging};
 use lwe_media::library::{self, LibraryEvent, LibraryWatcher};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -180,42 +181,36 @@ async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
     let initial_folders = config.general.library.clone();
 
     let (command_tx, command_rx) = std_mpsc::channel::<RenderCommand>();
+    let commands = Arc::new(Mutex::new(command_rx));
     let (load_tx, load_rx) = std_mpsc::channel::<LoadJob>();
     let waker = render::Waker::default();
     render::spawn_loader(load_rx, command_tx.clone(), waker.clone());
 
-    let render_handle = {
-        let snapshot = Arc::clone(&snapshot);
-        let config_path = config_path.clone();
-        std::thread::Builder::new()
-            .name("lwe-render".to_owned())
-            .spawn(move || {
-                if let Err(error) = render::run(
-                    config,
-                    config_path,
-                    command_rx,
-                    load_tx,
-                    Arc::clone(&snapshot),
-                    boot,
-                    waker,
-                ) {
-                    error!(%error, "render thread stopped");
-                    if let Ok(mut state) = snapshot.lock() {
-                        state.renderer_error = Some(error);
-                    }
-                }
-            })
-            .context("spawning the render thread")?
-    };
+    // FR-6.5: supervise the render thread. A crash is restarted with
+    // exponential backoff (max 5x/minute); after that, fall back to a static
+    // wallpaper instead of restarting forever.
+    let (render_done_tx, mut render_done_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let mut render_handle = Some(spawn_render_thread(
+        config,
+        config_path.clone(),
+        Arc::clone(&commands),
+        load_tx.clone(),
+        Arc::clone(&snapshot),
+        boot,
+        waker.clone(),
+        render_done_tx.clone(),
+    )?);
+    let mut restart_policy = RestartPolicy::default();
+    let mut render_started = Instant::now();
 
     let (watch_tx, watch_handle) = spawn_library_watch(paths.cache_dir().clone(), initial_folders)
         .context("spawning the library watcher thread")?;
 
     let state = Arc::new(AppState {
         started: Instant::now(),
-        config_path,
+        config_path: config_path.clone(),
         cache_dir: paths.cache_dir().clone(),
-        snapshot,
+        snapshot: Arc::clone(&snapshot),
         commands: command_tx.clone(),
         watch: watch_tx,
     });
@@ -228,6 +223,60 @@ async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
             _ = tokio::signal::ctrl_c() => {
                 info!("shutdown signal received");
                 break;
+            }
+            exited = render_done_rx.recv(), if render_handle.is_some() => {
+                let message = exited.unwrap_or_else(|| "renderer stopped".to_owned());
+                if let Some(handle) = render_handle.take() {
+                    let _ = handle.join();
+                }
+                if render_started.elapsed() >= std::time::Duration::from_secs(60) {
+                    restart_policy.record_success();
+                }
+                error!(%message, "renderer exited unexpectedly");
+                match restart_policy.record_failure(Instant::now()) {
+                    Some(delay) => {
+                        warn!(
+                            delay_ms = delay.as_millis() as u64,
+                            failures = restart_policy.failures_in_window(),
+                            "restarting the renderer after backoff"
+                        );
+                        if let Ok(mut state) = snapshot.lock() {
+                            state.renderer_error = Some(message);
+                        }
+                        tokio::time::sleep(delay).await;
+                        let next_config = Config::load_or_default(&config_path).unwrap_or_default();
+                        match spawn_render_thread(
+                            next_config,
+                            config_path.clone(),
+                            Arc::clone(&commands),
+                            load_tx.clone(),
+                            Arc::clone(&snapshot),
+                            Instant::now(),
+                            waker.clone(),
+                            render_done_tx.clone(),
+                        ) {
+                            Ok(handle) => {
+                                render_handle = Some(handle);
+                                render_started = Instant::now();
+                            }
+                            Err(error) => {
+                                error!(%error, "could not respawn the renderer");
+                                apply_static_fallback(&config_path);
+                            }
+                        }
+                    }
+                    None => {
+                        error!(
+                            "renderer failed more than 5 times in a minute; falling back to a static wallpaper"
+                        );
+                        if let Ok(mut state) = snapshot.lock() {
+                            state.renderer_error = Some(
+                                "renderer failed repeatedly; static fallback active".to_owned(),
+                            );
+                        }
+                        apply_static_fallback(&config_path);
+                    }
+                }
             }
             accepted = listener.accept() => {
                 match accepted {
@@ -253,10 +302,126 @@ async fn run(args: Args, boot: Instant) -> anyhow::Result<()> {
         warn!("library watcher thread panicked during shutdown");
     }
     let _ = command_tx.send(RenderCommand::Shutdown);
-    if render_handle.join().is_err() {
-        warn!("render thread panicked during shutdown");
+    if let Some(handle) = render_handle.take() {
+        if handle.join().is_err() {
+            warn!("render thread panicked during shutdown");
+        }
     }
     Ok(())
+}
+
+/// Spawn the render thread and report why it exited (FR-6.5).
+///
+/// Panics are caught here so the supervisor can restart the renderer instead
+/// of losing the whole daemon.
+#[allow(clippy::too_many_arguments)]
+fn spawn_render_thread(
+    config: Config,
+    config_path: PathBuf,
+    commands: Arc<Mutex<std_mpsc::Receiver<RenderCommand>>>,
+    loads: std_mpsc::Sender<LoadJob>,
+    snapshot: Arc<Mutex<Snapshot>>,
+    boot: Instant,
+    waker: render::Waker,
+    done: tokio::sync::mpsc::UnboundedSender<String>,
+) -> anyhow::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("lwe-render".to_owned())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render::run(
+                    config,
+                    config_path,
+                    commands,
+                    loads,
+                    Arc::clone(&snapshot),
+                    boot,
+                    waker,
+                )
+            }));
+            let message = match result {
+                Ok(Ok(())) => "renderer stopped".to_owned(),
+                Ok(Err(error)) => error,
+                Err(payload) => payload
+                    .downcast_ref::<&str>()
+                    .map(|text| (*text).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "renderer panicked".to_owned()),
+            };
+            error!(%message, "render thread stopped");
+            if let Ok(mut state) = snapshot.lock() {
+                state.renderer_error = Some(message.clone());
+            }
+            let _ = done.send(message);
+        })
+        .context("spawning the render thread")
+}
+
+/// Show a static image on the OS desktop when the renderer cannot be restarted
+/// (FR-6.5 fallback). Prefers an image assignment from the config; otherwise
+/// restores the wallpaper that was active before the daemon started.
+fn apply_static_fallback(config_path: &Path) {
+    let config = Config::load_or_default(config_path).unwrap_or_default();
+    let config_dir = config_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let backend = match lwe_platform::detect() {
+        Ok(backend) => backend,
+        Err(error) => {
+            warn!(%error, "static fallback: no display backend");
+            return;
+        }
+    };
+    let mut backend = backend;
+
+    let mut specs = Vec::new();
+    if let Some(spec) = config
+        .default
+        .as_ref()
+        .and_then(|entry| entry.wallpaper.clone())
+    {
+        specs.push(spec);
+    }
+    for entry in config.monitors.values() {
+        if let Some(spec) = &entry.wallpaper {
+            specs.push(spec.clone());
+        }
+    }
+
+    for spec in specs {
+        if spec.source() != WallpaperSource::Image {
+            continue;
+        }
+        let Ok(path) = resolve_locator(&spec, &config.general.library, &config_dir) else {
+            continue;
+        };
+        let Ok(frame) = lwe_media::image::load_image_capped(&path, config.media.max_height) else {
+            continue;
+        };
+        let out_dir = lwe_core::paths::cache_dir().unwrap_or_else(|_| config_dir.clone());
+        if std::fs::create_dir_all(&out_dir).is_err() {
+            continue;
+        }
+        let out = out_dir.join("fallback.png");
+        if lwe_media::image::save_png(&out, frame.width, frame.height, &frame.rgba).is_err() {
+            continue;
+        }
+        match backend.set_desktop_wallpaper(&out) {
+            Ok(true) => {
+                info!(path = %out.display(), wallpaper = %spec, "static fallback wallpaper applied");
+                return;
+            }
+            Ok(false) => break,
+            Err(error) => {
+                warn!(%error, "static fallback: could not set the desktop wallpaper");
+                break;
+            }
+        }
+    }
+
+    backend.restore_desktop_wallpaper();
+    info!("static fallback restored the previous desktop wallpaper");
 }
 
 async fn handle_connection(
@@ -304,6 +469,7 @@ async fn dispatch(state: &AppState, request: &Request) -> Response {
                 gpu_frame_ms: snapshot.gpu_frame_ms,
                 gpu_frame_max_ms: snapshot.gpu_frame_max_ms,
                 startup_ms: snapshot.startup_ms,
+                adapter: snapshot.adapter.clone(),
             }
         }
         Command::ListMonitors => Payload::Monitors {
@@ -332,6 +498,12 @@ async fn dispatch(state: &AppState, request: &Request) -> Response {
             Ok(message) => Payload::Ack { message },
             Err(message) => return Response::err(id, message),
         },
+        Command::GetWallpaper { monitor } => {
+            match wallpaper_assignments(state, monitor.as_deref()) {
+                Ok(entries) => Payload::Assignments { entries },
+                Err(message) => return Response::err(id, message),
+            }
+        }
         Command::ClearWallpaper { monitor, all } => {
             match clear_wallpaper(state, monitor.as_deref(), *all) {
                 Ok(message) => Payload::Ack { message },
@@ -430,6 +602,81 @@ fn assign_wallpaper(
         .map_err(|error| error.to_string())?;
     let _ = state.commands.send(RenderCommand::Config(Box::new(config)));
     Ok(format!("assigned {spec} to {target}"))
+}
+
+/// Resolve effective assignments for `lwe get` (FR-5.1).
+///
+/// Without a monitor, returns one entry per connected monitor plus the
+/// `default` entry. Precedence matches `lwe_core::assignment`: an explicit
+/// monitor entry wins, and an entry without `wallpaper` is an opt-out.
+fn wallpaper_assignments(
+    state: &AppState,
+    monitor: Option<&str>,
+) -> Result<Vec<AssignmentEntry>, String> {
+    let config = Config::load_or_default(&state.config_path).map_err(|error| error.to_string())?;
+    let ids: Vec<String> = match monitor {
+        Some(raw) => {
+            let id: MonitorId = raw
+                .parse()
+                .map_err(|_| format!("invalid monitor ID `{raw}`"))?;
+            vec![id.to_string()]
+        }
+        None => {
+            let mut ids: Vec<String> = snapshot(state)
+                .monitors
+                .iter()
+                .map(|m| m.id.to_string())
+                .collect();
+            ids.push(String::new());
+            ids
+        }
+    };
+    Ok(ids
+        .iter()
+        .map(|id| {
+            if id.is_empty() {
+                match &config.default {
+                    Some(entry) => AssignmentEntry {
+                        monitor: None,
+                        scope: "default".to_owned(),
+                        spec: entry.wallpaper.clone(),
+                        fit: entry
+                            .wallpaper
+                            .as_ref()
+                            .map(|_| entry.fit.unwrap_or_default()),
+                    },
+                    None => AssignmentEntry {
+                        monitor: None,
+                        scope: "none".to_owned(),
+                        spec: None,
+                        fit: None,
+                    },
+                }
+            } else {
+                resolve_entry(&config, id)
+            }
+        })
+        .collect())
+}
+
+fn resolve_entry(config: &Config, id: &str) -> AssignmentEntry {
+    let (scope, entry) = match config.monitors.get(id) {
+        Some(entry) => ("monitor", Some(entry)),
+        None => match &config.default {
+            Some(entry) => ("default", Some(entry)),
+            None => ("none", None),
+        },
+    };
+    let spec = entry.and_then(|entry| entry.wallpaper.clone());
+    let fit = spec
+        .as_ref()
+        .map(|_| entry.and_then(|entry| entry.fit).unwrap_or_default());
+    AssignmentEntry {
+        monitor: Some(id.to_owned()),
+        scope: scope.to_owned(),
+        spec,
+        fit,
+    }
 }
 
 fn clear_wallpaper(state: &AppState, monitor: Option<&str>, all: bool) -> Result<String, String> {
@@ -928,6 +1175,93 @@ mod tests {
         assert_eq!(media_kind(Path::new("a.mov")), Some(MediaKind::Video));
         assert_eq!(media_kind(Path::new("a.txt")), None);
         assert_eq!(media_kind(Path::new("no-extension")), None);
+    }
+
+    #[tokio::test]
+    async fn get_wallpaper_resolves_monitor_default_and_opt_out() {
+        let dir = temp_dir("get-wallpaper");
+        let config_path = dir.join("config.toml");
+        let mut config = Config::default();
+        let one: MonitorId = "DP-1:0x01".parse().expect("monitor id");
+        let two: MonitorId = "DP-2:0x02".parse().expect("monitor id");
+        config.set_monitor_wallpaper(
+            &one,
+            "image:one.png".parse().expect("spec"),
+            Some(lwe_core::config::Fit::Contain),
+        );
+        config.monitors.insert(
+            two.to_string(),
+            lwe_core::config::MonitorConfig {
+                wallpaper: None,
+                fit: Some(lwe_core::config::Fit::Stretch),
+            },
+        );
+        config.default = Some(lwe_core::config::MonitorConfig {
+            wallpaper: Some("shader:plasma".parse().expect("spec")),
+            fit: None,
+        });
+        config.save(&config_path).expect("must save config");
+
+        let endpoint = unique_endpoint("get-wallpaper");
+        let server = spawn_daemon(&endpoint, test_state(config_path));
+
+        let response = call(
+            &endpoint,
+            Command::GetWallpaper {
+                monitor: Some("DP-1:0x01".to_owned()),
+            },
+        )
+        .await;
+        match response.payload {
+            Some(Payload::Assignments { entries }) => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].scope, "monitor");
+                assert_eq!(
+                    entries[0].spec.as_ref().map(ToString::to_string),
+                    Some("image:one.png".to_owned())
+                );
+                assert_eq!(entries[0].fit, Some(lwe_core::config::Fit::Contain));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // An explicit entry without `wallpaper` is an opt-out, not default.
+        let response = call(
+            &endpoint,
+            Command::GetWallpaper {
+                monitor: Some("DP-2:0x02".to_owned()),
+            },
+        )
+        .await;
+        match response.payload {
+            Some(Payload::Assignments { entries }) => {
+                assert_eq!(entries[0].scope, "monitor");
+                assert!(entries[0].spec.is_none());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Unknown monitor falls back to `[default]`.
+        let response = call(
+            &endpoint,
+            Command::GetWallpaper {
+                monitor: Some("HDMI-1:0x03".to_owned()),
+            },
+        )
+        .await;
+        match response.payload {
+            Some(Payload::Assignments { entries }) => {
+                assert_eq!(entries[0].scope, "default");
+                assert_eq!(
+                    entries[0].spec.as_ref().map(ToString::to_string),
+                    Some("shader:plasma".to_owned())
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

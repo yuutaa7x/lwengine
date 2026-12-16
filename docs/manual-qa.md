@@ -65,6 +65,41 @@
   video applied and attached again. Unit test
   `corrupt_video_is_reported_as_decode_error` covers the typed decode error.
 
+## M3 P0 checks (2026-12-16)
+
+- **Smoke (Windows 11 AMD iGPU, release `video-ffmpeg`):** daemon running with
+  a static default wallpaper; `lwe status` reports adapter
+  `AMD Radeon(TM) Graphics`, backend `win32`; `lwe get` shows monitor and
+  default entries; `lwe pause` / `lwe resume` flip `paused`; `lwe doctor` passes
+  config, logs, permissions, ffmpeg, daemon, adapter, compositor (attach warns
+  for static images because they use the OS desktop API and report 0 surfaces).
+- **Autostart:** `lwe autostart on` wrote
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LWEngine` with the
+  quoted `lwed.exe` path; `status --json` reported it enabled; `off` removed it
+  and status returned disabled. Verified on the test machine; powered by
+  `reg.exe`, no admin.
+- **Power rules (FR-6.2–6.4):** the state machine is unit-tested. Live checks
+  still needed on a laptop/desktop: start a video or shader, open a borderless
+  fullscreen app (pause reason `fullscreen` in the log), lock the session
+  (`session_locked`), turn the display off (`display_off`), and unplug the
+  charger below the battery threshold (`battery`). Verify playback resumes when
+  the condition clears. Config switches: `[general] pause_on_fullscreen` and
+  `pause_on_battery_below` (0 disables).
+- **Supervisor (FR-6.5):** `RestartPolicy` unit tests cover backoff doubling,
+  the 5-per-minute budget, window recovery, and reset after a long run. A forced
+  renderer crash has not yet been reproduced live; simulate by killing the
+  render path only if a debug hook is added.
+- **DPI manifest (FR-3.3):** `PerMonitorV2` string is present in
+  `target\release\lwed.exe` (GNU build, `windres` resource). Mixed-DPI visual
+  check still waits for a multi-monitor machine.
+- **HEVC/VP9 (FR-2.2):** `lwe-media` tests generate 64x48 clips with
+  `libx265` (MP4) and `libvpx-vp9` (WebM) and decode the first frame; both pass
+  in default and `video-ffmpeg` builds. Not yet played on the desktop itself.
+- **Portable ZIP / installer (FR-7.1):** `scripts/package-windows.ps1` produces
+  `target\package\LWEngine-<version>-windows-x64-portable.zip` from `dist\`.
+  Installer EXE requires Inno Setup 6 (`iscc`), not installed on the test
+  machine; script prints a warning and skips it.
+
 ## Library watcher (2026-12-15)
 
 - Setup: config tes dengan satu folder library berisi 3 file media (a.png, b.mp4, real.mp4).

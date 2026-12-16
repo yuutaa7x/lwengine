@@ -10,13 +10,20 @@ Read order: this file → `docs/PRD.md` (requirements, IDs) → `docs/ROADMAP.md
 
 A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Two binaries: `lwed` (daemon, owns displays and render loop) and `lwe` (CLI client, talks over local IPC). A GUI is planned, not present.
 
-**Current state: M2 done (2026-12-16); M3 is next.** The 4K60 mid-range GPU check moved to M4 because the test machine cannot run 4K60. The workspace builds and runs: The workspace builds and runs: config,
+**Current state: M2 done (2026-12-16); M3 in progress.** The 4K60 mid-range GPU check moved to M4 because the test machine cannot run 4K60. The workspace builds and runs: config,
 logging, path resolution, IPC (named pipe / Unix socket), CLI, `doctor`, and two
 platform backends — `win32` (wallpaper window parented to the desktop shell) and
-`headless`. On Windows `lwed` renders an image, a video, or a WGSL shader behind
-the desktop icons, re-attaches after an `explorer.exe` restart, and downscales
-content to `[media] max_height`. Design rationale is in ADR-0004 (attachment) and
-ADR-0005 (video).
+`headless`. On Windows `lwed` renders an image (PNG/JPEG/WebP, AVIF via ffmpeg),
+a video, or a WGSL shader behind the desktop icons, re-attaches after an
+`explorer.exe` restart, and downscales content to `[media] max_height`. M3 P0
+items landed on 2026-12-16: power rules wired (`SHQueryUserNotificationState`,
+WTS session lock, display-power notifications, `GetSystemPowerStatus`),
+`lwe autostart on|off|status`, `lwe get`, complete `lwe doctor` (adapter,
+compositor, permissions, ffmpeg, attach), Per-Monitor V2 DPI manifest in
+`lwed.exe`, renderer supervisor with backoff + static fallback, and Windows
+packaging scripts (portable ZIP + Inno Setup script). Design rationale is in
+ADR-0004 (attachment), ADR-0005 (video), ADR-0006 (AVIF) and ADR-0009 (native
+video presenter).
 
 Known gaps (do not report these as new bugs):
 
@@ -45,12 +52,19 @@ Known gaps (do not report these as new bugs):
 - The zero-copy path assumes one subresource per frame: D3D12VA texture-array
   mode (`AV_D3D12VA_FRAME_FLAG_TEXTURE_ARRAY`) is not handled yet.
 
-- AVIF stills decode through `ffmpeg` as well (ADR-0006), so they are the only
-  image format that needs it; PNG, JPEG, and WebP decode in-process.
-- DPI awareness V2 is set at runtime, not via manifest (M3).
+- AVIF stills decode through `ffmpeg` (ADR-0006), so they are the only image
+  format that needs it; PNG, JPEG, and WebP decode in-process. Tests are in
+  `lwe-media/src/image.rs` with `assets/test/still.avif` and `alpha.avif`.
 - Multi-monitor and mixed-DPI setups are untested — only a single-monitor machine
   has been used so far.
-- No autostart, tray, installer, or updater yet.
+- Per-Monitor V2 DPI awareness is embedded via `crates/lwe-daemon/lwed.exe.manifest`
+  (FR-3.3); the runtime call stays only as a fallback.
+- Windows installer EXE is not built in CI yet: `scripts/package-windows.ps1`
+  produces the portable ZIP and compiles `packaging/windows/lwengine.iss` with
+  Inno Setup 6 when `iscc` is installed. Inno Setup is not on the test machine.
+- No tray icon, GUI, code signing, update channel, or updater yet (M3/M4/P2).
+- Power rules are unit-tested and smoke-tested with normal desktop state; live
+  fullscreen/lock/display-off/battery transitions still need the M3 manual QA pass.
 
 **Language conventions**
 

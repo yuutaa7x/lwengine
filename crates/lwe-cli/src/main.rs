@@ -41,6 +41,12 @@ enum CliCommand {
         #[arg(long, value_enum)]
         fit: Option<FitArg>,
     },
+    /// Show effective wallpaper assignment(s).
+    Get {
+        /// Monitor ID from `lwe list`; omit to show all monitors and default.
+        #[arg(long, value_name = "ID")]
+        monitor: Option<String>,
+    },
     /// Remove the wallpaper assignment for one monitor or the default.
     Clear {
         #[arg(long, value_name = "ID")]
@@ -54,6 +60,11 @@ enum CliCommand {
     Resume,
     /// Re-read the config from disk.
     Reload,
+    /// Manage per-user autostart at login (FR-6.1).
+    Autostart {
+        #[command(subcommand)]
+        command: AutostartCommand,
+    },
     /// Manage the folders scanned for wallpapers.
     Library {
         #[command(subcommand)]
@@ -84,6 +95,16 @@ enum ConfigCommand {
     Show,
     /// Validate the config file.
     Validate,
+}
+
+#[derive(Debug, Subcommand)]
+enum AutostartCommand {
+    /// Start lwed automatically at login.
+    On,
+    /// Do not start lwed automatically at login.
+    Off,
+    /// Show whether autostart is enabled.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -166,6 +187,10 @@ async fn run() -> anyhow::Result<()> {
             .await?;
             print_payload(&payload, cli.json);
         }
+        CliCommand::Get { monitor } => {
+            let payload = send(IpcCommand::GetWallpaper { monitor }).await?;
+            print_payload(&payload, cli.json);
+        }
         CliCommand::Clear { monitor, all } => {
             if all == monitor.is_some() {
                 bail!("pass exactly one of `--monitor <id>` or `--all`");
@@ -185,6 +210,7 @@ async fn run() -> anyhow::Result<()> {
             let payload = send(IpcCommand::Reload).await?;
             print_payload(&payload, cli.json);
         }
+        CliCommand::Autostart { command } => autostart(command, cli.json)?,
         CliCommand::Library { command } => {
             let command = match command {
                 LibraryCommand::Add { path } => IpcCommand::LibraryAdd { path },
@@ -324,6 +350,7 @@ fn print_payload(payload: &Payload, json: bool) {
             gpu_frame_ms,
             gpu_frame_max_ms,
             startup_ms,
+            adapter,
         } => {
             println!("lwed {version} (protocol {protocol})");
             println!("backend:    {backend}");
@@ -343,6 +370,9 @@ fn print_payload(payload: &Payload, json: bool) {
                 None => println!("startup:    no wallpaper shown yet"),
             }
             println!("paused:     {paused}");
+            if let Some(adapter) = adapter {
+                println!("adapter:    {adapter}");
+            }
             println!("config:     {config_path}");
         }
         Payload::Ack { message } => println!("{message}"),
@@ -372,6 +402,22 @@ fn print_payload(payload: &Payload, json: bool) {
         Payload::ConfigPath { path } => println!("{path}"),
         Payload::Config { toml } => print!("{toml}"),
         Payload::Valid { valid } => println!("config valid: {valid}"),
+        Payload::Assignments { entries } => {
+            if entries.is_empty() {
+                println!("no monitors detected");
+                return;
+            }
+            for entry in entries {
+                let target = entry.monitor.as_deref().unwrap_or("default");
+                match (&entry.spec, entry.fit) {
+                    (Some(spec), Some(fit)) => {
+                        println!("{target}: {spec} (fit {fit}, from {})", entry.scope)
+                    }
+                    (Some(spec), None) => println!("{target}: {spec} (from {})", entry.scope),
+                    (None, _) => println!("{target}: no wallpaper ({})", entry.scope),
+                }
+            }
+        }
         Payload::Library {
             folders,
             total,
@@ -507,6 +553,61 @@ async fn doctor(json: bool) -> anyhow::Result<bool> {
         detail: log_dir.display().to_string(),
     });
 
+    // FR-5.4: per-user directories must be writable (config, cache, logs).
+    let mut unwritable = Vec::new();
+    for (label, dir) in [
+        ("config", config_path.parent().map(Path::to_path_buf)),
+        ("cache", Some(paths.cache_dir().clone())),
+        ("logs", Some(log_dir.clone())),
+    ] {
+        let Some(dir) = dir else { continue };
+        let probe = dir.join(".lwe-write-probe");
+        let ok = std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&probe, b"lwe").is_ok();
+        if ok {
+            let _ = std::fs::remove_file(&probe);
+        } else {
+            unwritable.push(format!("{label} ({})", dir.display()));
+        }
+    }
+    if unwritable.is_empty() {
+        checks.push(Check {
+            name: "permissions",
+            level: Level::Ok,
+            detail: "config, cache, and log directories are writable".to_owned(),
+        });
+    } else {
+        checks.push(Check {
+            name: "permissions",
+            level: Level::Fail,
+            detail: format!("not writable: {}", unwritable.join(", ")),
+        });
+    }
+
+    // FFmpeg is only required for video and AVIF decoding.
+    let ffmpeg_bin = std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
+    match std::process::Command::new(&ffmpeg_bin)
+        .arg("-version")
+        .output()
+    {
+        Ok(output) if output.status.success() => {
+            let version = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .next()
+                .unwrap_or("ffmpeg")
+                .to_owned();
+            checks.push(Check {
+                name: "ffmpeg",
+                level: Level::Ok,
+                detail: version,
+            });
+        }
+        _ => checks.push(Check {
+            name: "ffmpeg",
+            level: Level::Warn,
+            detail: "not found on PATH (video and AVIF decoding need ffmpeg)".to_owned(),
+        }),
+    }
+
     let pong = ipc::transport::call(&Request {
         id: 1,
         command: IpcCommand::Ping,
@@ -538,6 +639,76 @@ async fn doctor(json: bool) -> anyhow::Result<bool> {
             level: Level::Warn,
             detail: "not running (start lwed to control wallpapers)".to_owned(),
         }),
+    }
+
+    // FR-5.4: GPU adapter, compositor backend, and attach status come from the
+    // daemon's live status snapshot.
+    let status = ipc::transport::call(&Request {
+        id: 2,
+        command: IpcCommand::Status,
+    })
+    .await;
+    match status {
+        Ok(response) if response.ok => {
+            if let Some(Payload::Status {
+                backend,
+                adapter,
+                assignments,
+                attached,
+                ..
+            }) = response.payload
+            {
+                match adapter {
+                    Some(name) => checks.push(Check {
+                        name: "adapter",
+                        level: Level::Ok,
+                        detail: name,
+                    }),
+                    None => checks.push(Check {
+                        name: "adapter",
+                        level: Level::Warn,
+                        detail: "daemon did not report a GPU adapter".to_owned(),
+                    }),
+                }
+                let compositor_level = if backend == "headless" {
+                    Level::Warn
+                } else {
+                    Level::Ok
+                };
+                checks.push(Check {
+                    name: "compositor",
+                    level: compositor_level,
+                    detail: format!("backend {backend}"),
+                });
+                let (attach_level, attach_detail) = if assignments == 0 {
+                    (Level::Ok, "no wallpaper assigned".to_owned())
+                } else if attached >= assignments {
+                    (
+                        Level::Ok,
+                        format!("{attached} of {assignments} monitor(s) rendering"),
+                    )
+                } else {
+                    (
+                        Level::Warn,
+                        format!(
+                            "{attached} of {assignments} monitor(s) use a GPU surface (static images use the OS desktop API and report 0)"
+                        ),
+                    )
+                };
+                checks.push(Check {
+                    name: "attach",
+                    level: attach_level,
+                    detail: attach_detail,
+                });
+            }
+        }
+        _ => {
+            checks.push(Check {
+                name: "adapter",
+                level: Level::Warn,
+                detail: "daemon not running; adapter unknown".to_owned(),
+            });
+        }
     }
 
     let all_ok = checks.iter().all(|check| check.level != Level::Fail);
@@ -607,4 +778,163 @@ fn latest_log_file(dir: &Path) -> Option<std::path::PathBuf> {
         .collect();
     entries.sort();
     entries.pop().map(|(_, path)| path)
+}
+
+/// Registry key and value for the per-user Windows Run entry (FR-6.1).
+#[cfg_attr(not(windows), allow(dead_code))]
+const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg_attr(not(windows), allow(dead_code))]
+const AUTOSTART_VALUE: &str = "LWEngine";
+
+/// Path to `lwed.exe` next to the running `lwe.exe`.
+fn lwed_path() -> anyhow::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe().context("resolving the current executable")?;
+    let dir = exe
+        .parent()
+        .context("the current executable has no parent directory")?;
+    Ok(dir.join(if cfg!(windows) { "lwed.exe" } else { "lwed" }))
+}
+
+/// Parse the command line out of `reg query` output.
+///
+/// The value line looks like `    LWEngine    REG_SZ    "C:\path\lwed.exe"`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_run_value(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix(AUTOSTART_VALUE)?;
+        let rest = rest.trim_start();
+        let rest = rest.strip_prefix("REG_SZ")?;
+        let value = rest.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+fn autostart(command: AutostartCommand, json: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        let lwed = lwed_path()?;
+        match command {
+            AutostartCommand::On => {
+                if !lwed.is_file() {
+                    bail!(
+                        "{} not found next to lwe; build or install lwed first",
+                        lwed.display()
+                    );
+                }
+                let command_line = format!("\"{}\"", lwed.display());
+                let output = std::process::Command::new("reg")
+                    .args([
+                        "add",
+                        AUTOSTART_KEY,
+                        "/v",
+                        AUTOSTART_VALUE,
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        &command_line,
+                        "/f",
+                    ])
+                    .output()
+                    .context("running reg.exe")?;
+                if !output.status.success() {
+                    bail!(
+                        "reg add failed: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    );
+                }
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"autostart": true, "command": command_line})
+                    );
+                } else {
+                    println!("autostart enabled: {command_line}");
+                }
+            }
+            AutostartCommand::Off => {
+                if autostart_status()?.is_some() {
+                    let output = std::process::Command::new("reg")
+                        .args(["delete", AUTOSTART_KEY, "/v", AUTOSTART_VALUE, "/f"])
+                        .output()
+                        .context("running reg.exe")?;
+                    if !output.status.success() {
+                        bail!(
+                            "reg delete failed: {}",
+                            String::from_utf8_lossy(&output.stderr).trim()
+                        );
+                    }
+                }
+                if json {
+                    println!("{}", serde_json::json!({"autostart": false}));
+                } else {
+                    println!("autostart disabled");
+                }
+            }
+            AutostartCommand::Status => {
+                let current = autostart_status()?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"autostart": current.is_some(), "command": current})
+                    );
+                } else if let Some(command) = current {
+                    println!("autostart enabled: {command}");
+                } else {
+                    println!("autostart disabled");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = json;
+        match command {
+            AutostartCommand::Status => {
+                println!("autostart disabled (Linux systemd unit lands in M5)");
+                Ok(())
+            }
+            _ => bail!(
+                "autostart is not implemented on this platform yet (Linux support lands in M5)"
+            ),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn autostart_status() -> anyhow::Result<Option<String>> {
+    let output = std::process::Command::new("reg")
+        .args(["query", AUTOSTART_KEY, "/v", AUTOSTART_VALUE])
+        .output()
+        .context("running reg.exe")?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_run_value(&String::from_utf8_lossy(&output.stdout)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_run_value_extracts_the_command() {
+        let output = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    LWEngine    REG_SZ    \"C:\\Tools\\LWEngine\\lwed.exe\"\r\n";
+        assert_eq!(
+            parse_run_value(output).as_deref(),
+            Some("\"C:\\Tools\\LWEngine\\lwed.exe\"")
+        );
+    }
+
+    #[test]
+    fn parse_run_value_ignores_missing_values() {
+        assert_eq!(
+            parse_run_value(
+                "ERROR: The system was unable to find the specified registry key or value."
+            ),
+            None
+        );
+        assert_eq!(parse_run_value(""), None);
+    }
 }

@@ -13,6 +13,7 @@ pub mod native;
 pub mod paths;
 pub mod policy;
 pub mod resolve;
+pub mod supervisor;
 
 /// Version of the `lwe` / `lwed` binaries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

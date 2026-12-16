@@ -26,15 +26,17 @@ lwe doctor              # cek config, folder library, dan status daemon
 | `lwe list` | Daftar monitor beserta stable ID, resolusi, skala, dan refresh rate. |
 | `lwe set <spec> --monitor <id> [--fit cover\|contain\|stretch\|center]` | Pasang wallpaper pada satu monitor. `<spec>` = `image:<file>`, `video:<file>`, atau `shader:<file\|plasma>`. |
 | `lwe set <spec> --all` | Pasang wallpaper default untuk monitor yang tidak punya assignment. |
+| `lwe get [--monitor <id>]` | Tampilkan assignment efektif (monitor menang atas default; entry tanpa wallpaper = opt-out). |
 | `lwe clear --monitor <id>` / `lwe clear --all` | Hapus assignment monitor tersebut / default. |
 | `lwe library add <path>` | Tambah folder ke `[general] library`. Folder harus ada dan berupa direktori. |
 | `lwe library remove <path>` | Hapus folder dari library. |
 | `lwe library list [--json]` | Daftar folder library dan apakah foldernya masih ada. |
 | `lwe library scan [--json]` | Hitung file media yang didukung (PNG/JPEG/WebP, MP4/MOV/WebM) di setiap folder. |
-| `lwe pause` / `lwe resume` | Hentikan / lanjutkan render tanpa mengubah config. |
+| `lwe pause` / `lwe resume` | Hentikan / lanjutkan render tanpa mengubah config. Pause otomatis ikut aturan `[general]` (fullscreen, sesi terkunci, layar mati, battery). |
+| `lwe autostart on\|off\|status` | Jalankan `lwed` saat login (Run key per-user, tanpa admin). `on` mencari `lwed.exe` di folder yang sama dengan `lwe.exe`. |
 | `lwe reload` | Baca ulang `config.toml` dari disk. |
 | `lwe config path` / `show` / `validate` | Lokasi config, isi efektif, dan validasi. |
-| `lwe doctor [--json]` | Diagnosa instalasi; exit non-zero kalau ada check yang gagal. |
+| `lwe doctor [--json]` | Diagnosa instalasi: config, library, izin tulis, ffmpeg, daemon, adapter GPU, compositor, status attach; exit non-zero kalau ada check yang gagal. |
 | `lwe logs [--tail N]` | Cetak ekor file log terbaru. |
 
 Semua perintah menerima `--json` untuk output yang bisa diparse.
@@ -56,5 +58,65 @@ daemon tetap jalan dan scan manual dipakai.
 ## Kalau ada masalah
 
 - `lwe: failed to reach lwed; is the daemon running?` — jalankan `lwed`.
+- `lwe autostart on` gagal `lwed.exe not found next to lwe` — letakkan `lwed.exe` dan `lwe.exe` dalam satu folder, atau pakai installer/portable ZIP.
+
+## Packaging (FR-7.1)
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1
+```
+
+Skrip membangun portable ZIP di `target\package\` dan, kalau Inno Setup 6
+(`ISCC.exe`) terpasang, membuat installer EXE per-user dari
+`packaging\windows\lwengine.iss` (tanpa UAC; install ke
+`%LOCALAPPDATA%\Programs\LWEngine`; autostart opsional lewat HKCU Run).
+Saat ini Inno Setup belum terpasang di mesin uji, jadi hanya portable ZIP yang
+sudah diverifikasi.
 - `folder ... does not exist` — path salah atau drive belum ter-mount.
 - `wallpaper ... not found` — cek `lwe library list`, lalu pakai path absolut.
+
+## Troubleshooting WorkerW (Windows)
+
+### Wallpaper tidak menempel di desktop
+
+- **Gejala:** Wallpaper muncul sebagai window biasa, bukan di belakang ikon desktop
+- **Penyebab:** Parent window (`WorkerW`) tidak ditemukan atau salah
+- **Solusi:**
+  1. Restart `lwed` — daemon akan otomatis menemukan `WorkerW` yang benar
+  2. Pastikan `explorer.exe` berjalan — `WorkerW` hanya ada saat shell aktif
+  3. Jika masalah berlanjut, restart `explorer.exe` (bukan `lwed`)
+
+### Wallpaper hilang setelah explorer restart
+
+- **Gejala:** Wallpaper menghilang setelah `explorer.exe` restart
+- **Penyebab:** `WorkerW` yang dipakai oleh daemon sudah tidak ada
+- **Solusi:**
+  1. Daemon akan otomatis mendeteksi shell restart (event `ShellRestarted`)
+  2. Re-attach dengan backoff 250ms → 2s
+  3. Jika tidak kembali setelah 10 detik, restart `lwed`
+
+### Wallpaper tidak muncul di Alt+Tab / taskbar
+
+- **Gejala:** Wallpaper muncul sebagai window biasa di Alt+Tab
+- **Penyebab:** Gaya window salah (caption, taskbar)
+- **Solusi:**
+  - Pastikan `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` digunakan
+  - Jangan panggil `SetForegroundWindow` pada window wallpaper
+  - Verifikasi dengan `lwe status --json` — cek field `backend`
+
+### DPI awareness / render blurry
+
+- **Gejala:** Wallpaper blurry di monitor DPI tinggi
+- **Penyebab:** DPI awareness V2 diset saat runtime, bukan via manifest
+- **Solusi:**
+  - Ini adalah keterbatasan M3, akan diperbaiki di rilis berikutnya
+  - Sementara, pastikan monitor scale = 1.0x (100%) di Windows Settings
+  - Multi-monitor mixed-DPI belum diuji
+
+### Wallpaper tidak kembali setelah lock screen
+
+- **Gejala:** Wallpaper tidak tampil kembali setelah unlock
+- **Penyebab:** Event `SessionUnlocked` tidak terproses
+- **Solusi:**
+  1. Cek log dengan `lwe logs` untuk error event
+  2. Restart `lwed` jika diperlukan

@@ -23,8 +23,10 @@ Pilih **Exit** di menu tray untuk keluar.
 ## Tab
 
 - **Library** — tambah/hapus folder library (folder picker native), scan ulang,
-  dan grid thumbnail 128px. Gambar PNG/JPEG/WebP di-decode langsung; video dan
-  AVIF mengambil satu frame lewat `ffmpeg` (placeholder bila `ffmpeg` tidak ada).
+  dan grid thumbnail 128px. Semua format (PNG/JPEG/WebP, video, AVIF) di-decode
+  lewat `lwe-media`; build/rilis dengan `video-ffmpeg` melakukannya in-process
+  dengan DLL FFmpeg yang dibundel, sedangkan build default memakai
+  `ffmpeg`/`ffprobe` eksternal (placeholder bila decoder tidak ada).
   Klik tile untuk memilih, lalu **Apply to all monitors** atau **Apply to selected
   monitor**. Tombol **Delete file…** menghapus file terpilih dari disk setelah
   konfirmasi (assignment yang menunjuk file itu ikut dibersihkan).

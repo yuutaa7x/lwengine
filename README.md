@@ -62,7 +62,7 @@ LWEngine mengambil jalan ketiga: **satu daemon kecil yang berperilaku benar pada
 - **Hemat daya secara default.** Pause otomatis saat aplikasi fullscreen, sesi terkunci, layar mati, atau battery di bawah threshold.
 - **Frame pacing monotonic.** Tidak ada `sleep(1/fps)` yang menumpuk drift; mengikuti `vblank` dan timestamp video.
 - **Config-first.** TOML yang bisa di-commit ke dotfiles, hot-reload, dan bisa dikontrol penuh lewat CLI.
-- **Native.** Satu binary kecil, decode video via ffmpeg (opsional), render via `wgpu` — bukan Chromium yang dibungkus.
+- **Native.** Satu binary kecil, decode video via FFmpeg in-process (opsional saat build dari source, dibundel di rilis Windows), render via `wgpu` — bukan Chromium yang dibungkus.
 
 ---
 
@@ -195,11 +195,13 @@ Prinsip yang dijaga ketat (detail di [`AGENTS.md`](AGENTS.md) §5):
 - **Linux:** `build-essential`, `pkg-config`, `libvulkan-dev`, `libwayland-dev`,
   `libxkbcommon-dev` (dua terakhir dibutuhkan untuk contoh `winit`).
 - **Video (opsional, M2):** ffmpeg development libraries (`libavcodec`,
-  `libavformat`, `libavutil`, `libswscale`). Build GNU yang memakai fitur ini
-  butuh DLL MSYS2 di samping `lwed.exe`; lihat `scripts/bundle-dlls.ps1`.
-  - Debian/Ubuntu: `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev`
-  - Windows: build ffmpeg atau gunakan vcpkg/MSYS2. Tanpa ini, decode video
-    tidak tersedia; sisa aplikasi tetap berjalan.
+  `libavformat`, `libavutil`, `libswscale`, `libavfilter`). Build GNU yang
+  memakai fitur `video-ffmpeg` butuh DLL MSYS2 di samping `lwed.exe` dan
+  `lwe-gui.exe`; rilis Windows sudah membundelnya lewat
+  `scripts/bundle-dlls.ps1`.
+  - Debian/Ubuntu: `libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libavfilter-dev`
+  - Windows: build ffmpeg atau gunakan vcpkg/MSYS2. Tanpa ini, build default
+    memakai proses `ffmpeg`/`ffprobe` di `PATH`; sisa aplikasi tetap berjalan.
 
 ---
 
@@ -232,7 +234,7 @@ cargo fmt --all --check
 
 ### Windows (toolchain GNU): jalankan `lwed.exe` tanpa MSYS2 di `PATH`
 
-Build dengan `--features video-ffmpeg` meng-import FFmpeg dan ±110 DLL MSYS2
+Build dengan `--features video-ffmpeg` meng-import FFmpeg dan ±113 DLL MSYS2
 (`swscale-10.dll`, `avcodec-63.dll`, `libwinpthread-1.dll`, …). Kalau folder
 `C:\msys64\mingw64\bin` tidak ada di `PATH`, Windows menampilkan dialog
 `System Error` "code execution cannot proceed" dan nama DLL-nya berbeda-beda.
@@ -240,22 +242,24 @@ FFmpeg tidak bisa di-link statis di sini (konflik simbol di MSYS2), jadi
 binernya dibundel dengan DLL-nya:
 
 ```powershell
-# PowerShell
-$env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-dlls.ps1 -Features video-ffmpeg
+# PowerShell (skrip otomatis menyetel PATH/PKG_CONFIG_PATH/LIBCLANG_PATH/FFMPEG_DIR)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-dlls.ps1
 ".\dist\lwed.exe"
 ```
 
 ```bash
 # Git Bash
-export PATH="/c/msys64/mingw64/bin:$PATH"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-dlls.ps1 -Features video-ffmpeg
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-dlls.ps1
 ./dist/lwed.exe
 ```
 
-`dist/` berisi `lwed.exe`, `lwe.exe`, dan DLL yang dibutuhkan (±179 MB); folder
-ini tidak di-commit. Tanpa `--features video-ffmpeg`, `lwed.exe` tidak butuh DLL
-tambahan, tetapi hanya punya decoder subprocess.
+`scripts/bundle-dlls.ps1` dan `scripts/package-windows.ps1` default ke
+`--features video-ffmpeg`: daemon, CLI, dan GUI memakai decoder in-process
+(termasuk thumbnail video/AVIF) sehingga pengguna tidak perlu `ffmpeg.exe`
+eksternal. `dist/` berisi `lwed.exe`, `lwe.exe`, `lwe-gui.exe`, ikon, dan DLL
+yang dibutuhkan; folder ini tidak di-commit. Tanpa `--features video-ffmpeg`
+(mis. `-Features @()`), binary tidak butuh DLL tambahan, tetapi hanya punya
+decoder subprocess yang mencari `ffmpeg`/`ffprobe` di `PATH`.
 
 Logging:
 
@@ -365,7 +369,7 @@ Aturan kompatibilitas:
 
 - Field yang tidak dikenal **tidak** membuat daemon gagal start (aman untuk versi lama/maju).
 - Nilai yang tidak valid gagal dengan pesan yang menyebut path-nya, mis. `monitor."DEL41A2:0x0A1B".fit`.
-- Video didecode lewat proses `ffmpeg`/`ffprobe` di `PATH` (lihat ADR-0005). Tanpa FFmpeg, `image:` dan `shader:` tetap jalan; `video:` gagal dengan pesan yang jelas.
+- Rilis Windows membawa decoder FFmpeg in-process (`video-ffmpeg`) untuk video dan AVIF, termasuk thumbnail GUI. Build dari source tanpa fitur itu memakai proses `ffmpeg`/`ffprobe` di `PATH` (lihat ADR-0005/ADR-0006); tanpa FFmpeg, `image:` (PNG/JPEG/WebP) dan `shader:` tetap jalan, sedangkan `video:`/AVIF gagal dengan pesan yang jelas.
 - `hw_decode = "auto"` memakai GPU (D3D11VA) hanya saat sumber jauh lebih tinggi dari output, mis. 4K di layar 1080p. Kalau driver atau file tidak mendukung, decode otomatis jatuh ke software.
 - Perubahan config di-reload otomatis; perubahan yang butuh restart dilaporkan eksplisit.
 
@@ -432,7 +436,7 @@ Diukur dengan `lwe-bench` pada mesin referensi yang dicatat di `docs/benchmarks.
 | RSS daemon, 1 monitor | ≤ 150 MB |
 | Start → frame pertama | ≤ 500 ms |
 | Shutdown bersih | ≤ 200 ms |
-| Ukuran installer | ≤ 25 MB (tanpa bundled ffmpeg) |
+| Ukuran installer | ≤ 60 MB (dengan bundled ffmpeg; terukur 51,6 MB); ≤ 25 MB tanpa bundled ffmpeg |
 | Crash-free session | ≥ 99.5% |
 
 Angka ini adalah **budget**, bukan klaim hasil. Benchmark akan dipublikasikan setiap akhir milestone.

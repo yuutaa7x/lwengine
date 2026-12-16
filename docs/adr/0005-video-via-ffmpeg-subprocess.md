@@ -95,6 +95,22 @@ criteria (≤ 8%) are still missed, but the remaining cost is now `lwed` itself
 (~18% at 1080p60) rather than decode (~9%). Next steps: staging ring buffer,
 zero-copy texture sharing instead of a pipe, and cheaper per-frame upload.
 
+## Addendum (2026-12-16): shipped Windows build uses in-process `video-ffmpeg`
+
+The Windows release is built with `--features video-ffmpeg`, which decodes
+through `ffmpeg-next` in-process (see the D3D12/no-copy work in
+`docs/benchmarks.md`) and bundles the transitive MSYS2 FFmpeg DLLs next to the
+exes via `scripts/bundle-dlls.ps1`. In that build a user needs no external
+`ffmpeg.exe`/`ffprobe.exe`; the same feature also enables in-process AVIF
+decoding (ADR-0006 addendum) and GUI thumbnails
+(`lwe_media::thumbnail::load_thumbnail`). The FFmpeg DLLs are delay-loaded, so
+image-only runs do not pay their load cost.
+
+The subprocess decoder remains the default build (no C toolchain or FFmpeg dev
+libraries required) and the fallback when `video-ffmpeg` is not enabled. The
+GNU release layout notes still apply: the bundled DLLs must stay next to the
+exes.
+
 ## Revisit when
 
 - `ffmpeg-next` builds cleanly on both our Windows targets (MSVC + GNU), or

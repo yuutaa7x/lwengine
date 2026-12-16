@@ -2418,6 +2418,7 @@ dependencies = [
  "egui",
  "image",
  "lwe-core",
+ "lwe-media",
  "rfd",
  "tokio",
  "toml",

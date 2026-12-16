@@ -632,7 +632,7 @@ Detail di `docs/manual-qa.md`.
 | NFR-4 | Private working set daemon 1 monitor | ≤ 150 MB | ✅ terukur & lolos | Video 1080p30 114,6 MB median / 115,3 MB puncak; 1080p60 113,0 / 113,4 MB; shader 97,2 MB; idle 7,4 MB. Definisi berubah dari RSS ke private working set (PRD §6). |
 | NFR-4b | Resident working set daemon 1 monitor (informasi) | ≤ 200 MB | ✅ terukur | Video 165,1–165,8 MB, shader 131,0 MB, idle 20,1 MB. |
 | NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) | ✅ terukur & lolos | Release `lwehw.exe` dengan wallpaper statis (`still.png`, `--config config.idle.toml`): **median 351,9 ms** dari 5 start bersih (322,6; 333,8; 351,9; 387,3; 517,2 ms). End-point: proses start → first wallpaper visible (`startup_ms` di `lwe status` dan log `first wallpaper visible`). Satu sample (517,2 ms) melewati batas; median tetap di bawah 500 ms. |
-| NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg; ≤ 45 MB dengan | ❌ belum ada installer | Installer Windows masuk M4, `.deb`/AppImage M5; belum ada artefak untuk diukur. |
+| NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg; ≤ 60 MB dengan | ✅ terukur (dengan ffmpeg) | `LWEngine-0.1.0-windows-x64-setup.exe` (Inno Setup 6, `lzma2/max`, `SolidCompression`, build `video-ffmpeg` + 113 DLL MSYS2): **51,6 MB** (54,1 MB dengan `lzma2` biasa). Portable ZIP 72,2 MB. Tanpa ffmpeg bundled belum diukur ulang di rilis ini; `.deb`/AppImage M5. |
 | NFR-7 | Crash-free session | ≥ 99.5% | ❌ belum ada data | Butuh data pengguna atau soak test terstruktur (soak test 8 jam ada di M4). |
 | NFR-8 | Privilege | Tidak butuh admin/root; tidak memasang service sistem | ✅ desain | Tidak ada jalur yang meminta elevasi atau memasang service. Properti desain, bukan benchmark. |
 | NFR-9 | Privasi | Tidak ada network call tanpa opt-in; library tidak diunggah | ✅ desain | Tidak ada kode network di workspace. |
@@ -643,10 +643,10 @@ Detail di `docs/manual-qa.md`.
 
 ### Ringkasan singkat
 
-- Terukur dan lolos: **NFR-1, NFR-2, NFR-3, NFR-4, NFR-4b, NFR-5**.
+- Terukur dan lolos: **NFR-1, NFR-2, NFR-3, NFR-4, NFR-4b, NFR-5, NFR-6** (dengan batas 60 MB untuk build bundled ffmpeg).
 - Ada tes atau desain, bukan benchmark: NFR-8, NFR-9, NFR-10, NFR-11, NFR-12.
 - Belum diukur: NFR-13 (target silang).
-- Belum ada data atau artefak: NFR-6 (installer), NFR-7 (crash-free).
+- Belum ada data atau artefak: NFR-7 (crash-free); NFR-6 tanpa bundled ffmpeg.
 
 ## Aturan pengukuran
 

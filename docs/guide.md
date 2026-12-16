@@ -117,11 +117,11 @@ Catatan khusus video:
 - `lwe set` menulis path video ke user config; kalau ingin kembali ke wallpaper sebelumnya, simpan salinan `config.toml` dulu.
 - Proses bernama `lwed.exe` membesar working set di mesin ini; kasih nama build lain saat ukur memori.
 - Jika video gagal decode, daemon laporkan error OS dan awetkan konten sebelumnya — tidak fallback ke placeholder berputar.
-- Jalur HW decode (D3D12VA shared texture) butuh library ffmpeg di mesin. Cek dengan `cargo check -p lwe-daemon --features video-ffmpeg`.
+- Jalur HW decode (D3D12VA shared texture) butuh library dev ffmpeg saat build. Cek dengan `cargo check -p lwe-daemon --features video-ffmpeg`; rilis Windows sudah membundel DLL FFmpeg (decoder in-process untuk video dan AVIF).
 
 ## Troubleshooting cepat
 
 - "lwe: failed to reach lwed" — daemon belum berjalan atau berhenti. Mulai ulang.
-- Video nggak muncul — cek log dengan `lwe logs` dan pastikan `ffmpeg` ada di PATH atau set `LWE_FFMPEG`.
+- Video nggak muncul — cek log dengan `lwe logs`. Rilis Windows memakai decoder in-process (tidak butuh `ffmpeg.exe`); build source default butuh `ffmpeg`/`ffprobe` di PATH atau set `LWE_FFMPEG`.
 - Memori naik terus saat pause — bug lama, sudah diperbaiki: pause sekarang menghentikan upload frame (lihat `CHANGELOG.md`).
 - SSD nyala — biasanya dari pipe traffic video (membaca frame decode), bukan write SSD.

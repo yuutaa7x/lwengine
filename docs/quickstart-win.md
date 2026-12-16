@@ -6,9 +6,13 @@ konfigurasi ada di `docs/config-reference.md`.
 
 ## Prasyarat
 
-- Build `lwed.exe` dan `lwe.exe` dari commit yang sama (IPC-nya berversi).
-- Video butuh `ffmpeg` dan `ffprobe` di `PATH` (ADR-0005). Gambar dan shader
-  tidak butuh tool eksternal.
+- Build `lwed.exe`, `lwe.exe`, dan `lwe-gui.exe` dari commit yang sama
+  (IPC-nya berversi).
+- Rilis Windows dibangun dengan `--features video-ffmpeg` dan membundel DLL
+  FFmpeg, jadi video dan AVIF (termasuk thumbnail GUI) jalan tanpa
+  `ffmpeg.exe`/`ffprobe.exe` eksternal. Build source default tanpa fitur itu
+  membutuhkan `ffmpeg` dan `ffprobe` di `PATH` (ADR-0005/ADR-0006); gambar
+  PNG/JPEG/WebP dan shader tidak butuh tool eksternal.
 
 ## Menjalankan daemon
 
@@ -70,8 +74,10 @@ Skrip membangun portable ZIP di `target\package\` dan, kalau Inno Setup 6
 (`ISCC.exe`) terpasang, membuat installer EXE per-user dari
 `packaging\windows\lwengine.iss` (tanpa UAC; install ke
 `%LOCALAPPDATA%\Programs\LWEngine`; autostart opsional lewat HKCU Run).
-Saat ini Inno Setup belum terpasang di mesin uji, jadi hanya portable ZIP yang
-sudah diverifikasi.
+Rilis Windows default dibangun dengan `--features video-ffmpeg` dan membundel
+DLL FFmpeg, jadi installer dan portable ZIP bisa dipakai tanpa `ffmpeg.exe`
+eksternal. Portable ZIP dan installer EXE sudah diverifikasi di mesin uji
+(Inno Setup 6 terpasang; lihat `docs/manual-qa.md`).
 - `folder ... does not exist` — path salah atau drive belum ter-mount.
 - `wallpaper ... not found` — cek `lwe library list`, lalu pakai path absolut.
 

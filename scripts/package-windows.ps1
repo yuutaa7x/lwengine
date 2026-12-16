@@ -7,17 +7,23 @@
 #   ... -SkipBundle        reuse the existing dist\ folder
 #   ... -SkipInstaller     build only the portable ZIP
 #   ... -Version 0.1.0     override the version read from Cargo.toml
+#   ... -Features @()      build without the in-process FFmpeg decoder
+#
+# By default the release is built with `--features video-ffmpeg` and bundles
+# the MSYS2 FFmpeg DLLs, so users do not need an external ffmpeg install.
 param(
     [string]$Version = "",
     [switch]$SkipBundle,
     [switch]$SkipInstaller,
-    [string]$MinGW = "C:\msys64\mingw64\bin"
+    [string]$MinGW = "C:\msys64\mingw64\bin",
+    [string[]]$Features = @("video-ffmpeg")
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $packageDir = Join-Path $root "target\package"
 $dist = Join-Path $root "dist"
+$featureList = @($Features | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 
 if (-not $Version) {
     $cargo = Get-Content (Join-Path $root "Cargo.toml") -Raw
@@ -29,7 +35,7 @@ if (-not $Version) {
 }
 
 if (-not $SkipBundle) {
-    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "bundle-dlls.ps1") -Dist "dist" -MinGW $MinGW
+    & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "bundle-dlls.ps1") -Dist "dist" -MinGW $MinGW -Features ($featureList -join ",")
     if ($LASTEXITCODE -ne 0) { throw "bundle-dlls.ps1 failed" }
 }
 
@@ -58,8 +64,12 @@ The CLI lwe.exe controls the running daemon:
   lwe config show
   lwe doctor
 
+Video and AVIF decoding (including GUI thumbnails) run in-process through the
+bundled FFmpeg DLLs. No external ffmpeg.exe or ffprobe.exe installation is
+needed; keep the DLLs next to the exe files.
+
 The GUI application lwe-gui.exe provides a native Rust interface for managing wallpaper settings:
-  - Library tab: folder picker, thumbnail grid (video/AVIF via ffmpeg), apply or delete files
+  - Library tab: folder picker, thumbnail grid (PNG/JPEG/WebP/video/AVIF), apply or delete files
   - Monitors tab: per-monitor assignment
   - Power & Media tab: edit power rules and media settings
   - Status tab: live daemon diagnostics

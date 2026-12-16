@@ -221,6 +221,12 @@ impl VideoDecoder {
         (self.width, self.height)
     }
 
+    /// The pipe decoder always starts at the first frame; seeking is not
+    /// supported, so this reports `false` without consuming frames.
+    pub const fn seek_to_seconds(&mut self, _seconds: f64) -> bool {
+        false
+    }
+
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
         self.next_frame_with(None, None)
     }

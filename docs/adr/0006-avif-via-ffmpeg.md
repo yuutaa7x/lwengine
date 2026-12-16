@@ -74,6 +74,17 @@ Test fixtures live in `assets/test/` and are generated from synthetic pixels
 487 bytes). Tests skip with a printed warning when `ffmpeg`/`ffprobe` are not on
 `PATH`, so CI without them reports a skip rather than a silent pass.
 
+## Addendum (2026-12-16): in-process AVIF on `video-ffmpeg` builds
+
+Builds with `--features video-ffmpeg` (including the Windows release) no
+longer spawn `ffmpeg` for AVIF. `lwe-media` demuxes the AVIF container with
+`ffmpeg-next`, decodes the primary and optional `title=Alpha` streams, and
+converts to RGBA through a small FFmpeg filter graph so the frame's colour
+range and matrix (AVIF is often full-range BT.601) are honoured. The
+subprocess path stays for default builds without the feature. Colour
+conversion uses FFmpeg's own format negotiation rather than raw `swscale`
+defaults, which would assume limited-range video.
+
 ## Revisit when
 
 - `image` ships a pure-Rust AVIF decoder behind a feature (no system libdav1d),

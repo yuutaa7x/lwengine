@@ -96,9 +96,20 @@
   `libx265` (MP4) and `libvpx-vp9` (WebM) and decode the first frame; both pass
   in default and `video-ffmpeg` builds. Not yet played on the desktop itself.
 - **Portable ZIP / installer (FR-7.1):** `scripts/package-windows.ps1` produces
-  `target\package\LWEngine-<version>-windows-x64-portable.zip` from `dist\`.
-  Installer EXE requires Inno Setup 6 (`iscc`), not installed on the test
-  machine; script prints a warning and skips it.
+  both `target\package\LWEngine-<version>-windows-x64-portable.zip` and, with
+  Inno Setup 6 (`ISCC.exe`), the per-user installer EXE from `dist\`.
+- **Bundled FFmpeg release (2026-12-16, Windows 11, AMD iGPU):**
+  `scripts/package-windows.ps1` with the default `video-ffmpeg` feature built
+  all three exes and bundled 113 MSYS2 DLLs (`dist\` 187 MB; installer 51.6 MB
+  with `lzma2/max`, portable ZIP 72.2 MB). Running `dist\lwed.exe --config
+  <video config>` with `PATH=C:\Windows\System32;C:\Windows` (no
+  `ffmpeg.exe`/`ffprobe.exe`) decoded and rendered `loop-tiny.mp4`; the process
+  loaded `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, and
+  `swscale-10.dll` from `dist\`, and `dist\lwe.exe doctor` reported `ffmpeg:
+  in-process decoder (bundled FFmpeg libraries)`. The same check with
+  `dist\lwe-gui.exe` (sanitized `PATH`) kept the GUI alive and loaded the same
+  FFmpeg DLLs into both `lwe-gui.exe` and its auto-started `lwed.exe` while the
+  library grid decoded video thumbnails.
 
 ## Library watcher (2026-12-15)
 

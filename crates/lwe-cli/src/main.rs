@@ -583,29 +583,42 @@ async fn doctor(json: bool) -> anyhow::Result<bool> {
         });
     }
 
-    // FFmpeg is only required for video and AVIF decoding.
-    let ffmpeg_bin = std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
-    match std::process::Command::new(&ffmpeg_bin)
-        .arg("-version")
-        .output()
+    // FFmpeg is only required for video and AVIF decoding. A build with the
+    // in-process decoder (the Windows release) carries FFmpeg as DLLs, so an
+    // external `ffmpeg` binary on PATH is not a requirement there.
+    #[cfg(feature = "video-ffmpeg")]
     {
-        Ok(output) if output.status.success() => {
-            let version = String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .next()
-                .unwrap_or("ffmpeg")
-                .to_owned();
-            checks.push(Check {
-                name: "ffmpeg",
-                level: Level::Ok,
-                detail: version,
-            });
-        }
-        _ => checks.push(Check {
+        checks.push(Check {
             name: "ffmpeg",
-            level: Level::Warn,
-            detail: "not found on PATH (video and AVIF decoding need ffmpeg)".to_owned(),
-        }),
+            level: Level::Ok,
+            detail: "in-process decoder (bundled FFmpeg libraries)".to_owned(),
+        });
+    }
+    #[cfg(not(feature = "video-ffmpeg"))]
+    {
+        let ffmpeg_bin = std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
+        match std::process::Command::new(&ffmpeg_bin)
+            .arg("-version")
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let version = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("ffmpeg")
+                    .to_owned();
+                checks.push(Check {
+                    name: "ffmpeg",
+                    level: Level::Ok,
+                    detail: version,
+                });
+            }
+            _ => checks.push(Check {
+                name: "ffmpeg",
+                level: Level::Warn,
+                detail: "not found on PATH (video and AVIF decoding need ffmpeg)".to_owned(),
+            }),
+        }
     }
 
     let pong = ipc::transport::call(&Request {

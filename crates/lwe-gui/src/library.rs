@@ -5,15 +5,14 @@
 //! grid. Walking and decoding happen on a worker thread; the UI thread only
 //! receives finished items and `ColorImage`s and uploads them as textures.
 //!
-//! PNG/JPEG/WebP decode in-process through the `image` crate. Videos and AVIF
-//! stills need `ffmpeg` (ADR-0005/ADR-0006): the worker extracts one frame at
-//! [`THUMBNAIL_SIZE`] and decodes the PNG pipe in-process. When `ffmpeg` is
-//! missing or a file cannot be decoded, the tile falls back to a labelled
-//! placeholder and can still be applied.
+//! Thumbnails go through `lwe-media`'s thumbnail decoder. With the
+//! `video-ffmpeg` feature every format (including video and AVIF) decodes
+//! in-process; without it, videos and AVIF use the external `ffmpeg` binary
+//! (ADR-0005/ADR-0006). When a file cannot be decoded, the tile falls back to
+//! a labelled placeholder and can still be applied.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -215,129 +214,44 @@ fn collect_folder(
 
 /// Decode `item` and shrink it to at most [`THUMBNAIL_SIZE`] on the long edge.
 /// `None` when the file cannot be decoded (corrupt, unsupported, missing
-/// `ffmpeg`, or removed while scanning).
+/// decoder, or removed while scanning).
 fn decode_thumbnail(item: &MediaItem) -> Option<ColorImage> {
-    if is_avif(&item.path) {
-        // AVIF decodes only through ffmpeg (ADR-0006).
-        let bytes = extract_frame_ffmpeg(&item.path, false)?;
-        return image_from_bytes(&bytes, THUMBNAIL_SIZE);
-    }
-    match item.kind {
-        MediaKind::Image => {
-            let decoded = ::image::ImageReader::open(&item.path)
-                .ok()?
-                .with_guessed_format()
-                .ok()?
-                .decode()
-                .ok()?;
-            image_from_dynamic(decoded, THUMBNAIL_SIZE)
-        }
-        MediaKind::Video => {
-            // Seek a little into the clip for a representative frame; a very
-            // short clip can have no frame at 1 s, so retry from the start.
-            let bytes = extract_frame_ffmpeg(&item.path, true)
-                .or_else(|| extract_frame_ffmpeg(&item.path, false))?;
-            image_from_bytes(&bytes, THUMBNAIL_SIZE)
-        }
-    }
-}
-
-/// Is `path` an AVIF still? Those need the ffmpeg decoder (ADR-0006).
-fn is_avif(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("avif"))
-}
-
-/// Decode an encoded image (e.g. ffmpeg's PNG pipe) into a thumbnail.
-fn image_from_bytes(bytes: &[u8], max_edge: u32) -> Option<ColorImage> {
-    let decoded = ::image::load_from_memory(bytes).ok()?;
-    image_from_dynamic(decoded, max_edge)
-}
-
-/// Shrink a decoded image to at most `max_edge` on its long edge, keeping the
-/// aspect ratio, and convert it for egui.
-fn image_from_dynamic(decoded: ::image::DynamicImage, max_edge: u32) -> Option<ColorImage> {
-    let thumb = decoded.thumbnail(max_edge, max_edge);
-    let rgba = thumb.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
+    let frame = lwe_media::thumbnail::load_thumbnail(&item.path, THUMBNAIL_SIZE).ok()?;
+    if frame.width == 0 || frame.height == 0 {
         return None;
     }
     Some(ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        rgba.as_raw(),
+        [frame.width as usize, frame.height as usize],
+        &frame.rgba,
     ))
 }
 
-/// Program used for thumbnails. Matches `lwe-media`'s override so a custom
-/// FFmpeg install works for both the daemon and the GUI.
-fn ffmpeg_program() -> String {
-    std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned())
-}
-
-/// Extract one frame as PNG bytes through a local `ffmpeg` process.
-///
-/// `seek_one_second` seeks to 1 s for videos so the preview is not always the
-/// (often black) first frame. AVIF stills pass `false`.
-fn extract_frame_ffmpeg(path: &Path, seek_one_second: bool) -> Option<Vec<u8>> {
-    let scale = format!(
-        "scale={size}:{size}:force_original_aspect_ratio=decrease",
-        size = THUMBNAIL_SIZE
-    );
-    let mut command = Command::new(ffmpeg_program());
-    command
-        .arg("-v")
-        .arg("error")
-        .arg("-nostdin")
-        .arg("-threads")
-        .arg("2");
-    if seek_one_second {
-        command.arg("-ss").arg("1");
-    }
-    command
-        .arg("-i")
-        .arg(path)
-        .arg("-frames:v")
-        .arg("1")
-        .arg("-an")
-        .arg("-vf")
-        .arg(&scale)
-        .arg("-f")
-        .arg("image2pipe")
-        .arg("-vcodec")
-        .arg("png")
-        .arg("-")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // Do not flash a console window for every thumbnail.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return None;
-    }
-    Some(output.stdout)
-}
-
-/// Probe whether `ffmpeg` can be started; used by tests to skip loudly.
+/// Whether videos and AVIF can be decoded in this build. Without the feature
+/// that needs `ffmpeg`/`ffprobe` on `PATH`; tests skip loudly otherwise.
 #[cfg(test)]
-fn ffmpeg_available() -> bool {
-    let ok = Command::new(ffmpeg_program())
-        .arg("-version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    if !ok {
-        eprintln!("SKIPPED: thumbnail test needs ffmpeg on PATH (or LWE_FFMPEG)");
+fn decoder_available() -> bool {
+    #[cfg(feature = "video-ffmpeg")]
+    {
+        true
     }
-    ok
+    #[cfg(not(feature = "video-ffmpeg"))]
+    {
+        use std::process::{Command, Stdio};
+        let has = |program: &str| {
+            Command::new(program)
+                .arg("-version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        };
+        let ready = has("ffmpeg") && has("ffprobe");
+        if !ready {
+            eprintln!("SKIPPED: thumbnail test needs ffmpeg and ffprobe on PATH (or LWE_FFMPEG)");
+        }
+        ready
+    }
 }
 
 #[cfg(test)]
@@ -427,7 +341,7 @@ mod tests {
 
     #[test]
     fn decodes_video_thumbnail_when_ffmpeg_is_available() {
-        if !ffmpeg_available() {
+        if !decoder_available() {
             return;
         }
         let item = MediaItem {
@@ -435,7 +349,7 @@ mod tests {
             kind: MediaKind::Video,
             name: "loop-tiny.mp4".to_owned(),
         };
-        let image = decode_thumbnail(&item).expect("ffmpeg must extract a video frame");
+        let image = decode_thumbnail(&item).expect("video must extract a thumbnail");
         assert!(image.size[0] > 0 && image.size[1] > 0);
         assert!(image.size[0] <= THUMBNAIL_SIZE as usize);
         assert!(image.size[1] <= THUMBNAIL_SIZE as usize);
@@ -443,7 +357,7 @@ mod tests {
 
     #[test]
     fn decodes_avif_thumbnail_when_ffmpeg_is_available() {
-        if !ffmpeg_available() {
+        if !decoder_available() {
             return;
         }
         let item = MediaItem {
@@ -451,7 +365,7 @@ mod tests {
             kind: MediaKind::Image,
             name: "still.avif".to_owned(),
         };
-        let image = decode_thumbnail(&item).expect("ffmpeg must decode an AVIF still");
+        let image = decode_thumbnail(&item).expect("AVIF must decode a thumbnail");
         assert!(image.size[0] > 0 && image.size[1] > 0);
         assert!(image.size[0] <= THUMBNAIL_SIZE as usize);
         assert!(image.size[1] <= THUMBNAIL_SIZE as usize);

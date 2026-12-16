@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub mod image;
 pub mod library;
+pub mod thumbnail;
 pub mod video;
 
 /// One decoded frame in tightly packed RGBA8.

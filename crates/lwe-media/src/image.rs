@@ -5,20 +5,25 @@
 //! render thread (INV-5); the caller decides where.
 //!
 //! PNG, JPEG, and WebP decode in-process through the `image` crate. AVIF goes
-//! through a local `ffmpeg` process instead: the `image` crate only ships a
-//! pure-Rust AVIF *encoder*, and its decoder links a system `libdav1d`
-//! (ADR-0006). Everything here still returns the same [`Frame`].
+//! through a local `ffmpeg` process by default, or in-process through
+//! `ffmpeg-next` when the `video-ffmpeg` feature is enabled: the `image` crate
+//! only ships a pure-Rust AVIF *encoder*, and its decoder links a system
+//! `libdav1d` (ADR-0006). Everything here still returns the same [`Frame`].
 
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[cfg(not(feature = "video-ffmpeg"))]
+use std::process::{Command, Stdio};
+
+#[cfg(not(feature = "video-ffmpeg"))]
 use serde_json::Value;
 
 use crate::{Frame, FrameSource, MediaError, SourceInfo};
 
-/// Formats [`load_image`] can load. AVIF needs `ffmpeg` on `PATH` (ADR-0006);
-/// the rest decode in-process.
+/// Formats [`load_image`] can load. AVIF needs `ffmpeg` on `PATH` by default;
+/// with the `video-ffmpeg` feature all formats, including AVIF, decode
+/// in-process.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["avif", "png", "jpg", "jpeg", "webp"];
 
 /// Extension routed to the `ffmpeg` decoder rather than the `image` crate.
@@ -111,15 +116,18 @@ fn has_extension(path: &Path, extension: &str) -> bool {
 }
 
 /// Program used to decode. Overridable for tests and unusual installs.
+#[cfg(not(feature = "video-ffmpeg"))]
 fn decode_program() -> String {
     std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned())
 }
 
+#[cfg(not(feature = "video-ffmpeg"))]
 fn probe_program() -> String {
     std::env::var("LWE_FFPROBE").unwrap_or_else(|_| "ffprobe".to_owned())
 }
 
 /// What `ffprobe` reports about an AVIF file.
+#[cfg(not(feature = "video-ffmpeg"))]
 struct AvifInfo {
     width: u32,
     height: u32,
@@ -129,6 +137,7 @@ struct AvifInfo {
 }
 
 /// Read the geometry (and alpha presence) of an AVIF file.
+#[cfg(not(feature = "video-ffmpeg"))]
 fn probe_avif(path: &Path) -> Result<AvifInfo, MediaError> {
     let output = Command::new(probe_program())
         .args([
@@ -205,6 +214,7 @@ fn probe_avif(path: &Path) -> Result<AvifInfo, MediaError> {
 ///
 /// The colour and alpha planes arrive as separate streams, so alpha files need
 /// `alphamerge`; otherwise ffmpeg happily returns opaque pixels.
+#[cfg(not(feature = "video-ffmpeg"))]
 fn decode_avif(path: &Path) -> Result<(u32, u32, Vec<u8>), MediaError> {
     let info = probe_avif(path)?;
     let mut command = Command::new(decode_program());
@@ -254,6 +264,9 @@ fn decode_avif(path: &Path) -> Result<(u32, u32, Vec<u8>), MediaError> {
     }
     Ok((info.width, info.height, output.stdout))
 }
+
+#[cfg(feature = "video-ffmpeg")]
+include!("image_avif_inprocess.rs");
 
 /// A wallpaper source that yields the same image once.
 #[derive(Debug)]
@@ -319,23 +332,34 @@ mod tests {
             .join(name)
     }
 
-    /// AVIF needs the external decoder; skip loudly instead of passing silently.
+    /// AVIF needs the external decoder only without `video-ffmpeg`; skip
+    /// loudly instead of passing silently.
     fn ffmpeg_available() -> bool {
-        let has = |program: &str| {
-            Command::new(program)
-                .arg("-version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false)
-        };
-        let ready = has("ffmpeg") && has("ffprobe");
-        if !ready {
-            eprintln!("SKIPPED: AVIF decode test needs ffmpeg and ffprobe on PATH (see ADR-0006)");
+        #[cfg(feature = "video-ffmpeg")]
+        {
+            true
         }
-        ready
+        #[cfg(not(feature = "video-ffmpeg"))]
+        {
+            use std::process::{Command, Stdio};
+            let has = |program: &str| {
+                Command::new(program)
+                    .arg("-version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            };
+            let ready = has("ffmpeg") && has("ffprobe");
+            if !ready {
+                eprintln!(
+                    "SKIPPED: AVIF decode test needs ffmpeg and ffprobe on PATH (see ADR-0006)"
+                );
+            }
+            ready
+        }
     }
 
     fn pixel(frame: &Frame, x: u32, y: u32) -> [u8; 4] {

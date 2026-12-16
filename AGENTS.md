@@ -52,9 +52,13 @@ Known gaps (do not report these as new bugs):
 - The zero-copy path assumes one subresource per frame: D3D12VA texture-array
   mode (`AV_D3D12VA_FRAME_FLAG_TEXTURE_ARRAY`) is not handled yet.
 
-- AVIF stills decode through `ffmpeg` (ADR-0006), so they are the only image
-  format that needs it; PNG, JPEG, and WebP decode in-process. Tests are in
-  `lwe-media/src/image.rs` with `assets/test/still.avif` and `alpha.avif`.
+- AVIF stills decode through `ffmpeg` in default builds (ADR-0006), so they
+  are the only image format that needs it there; on `video-ffmpeg` builds
+  (including the Windows release) AVIF decodes in-process. PNG, JPEG, and WebP
+  always decode in-process. Tests are in `lwe-media/src/image.rs` with
+  `assets/test/still.avif` and `alpha.avif`. GUI thumbnails for all formats go
+  through `lwe_media::thumbnail::load_thumbnail` (in-process under
+  `video-ffmpeg`, subprocess fallback otherwise).
 - Multi-monitor and mixed-DPI setups are untested — only a single-monitor machine
   has been used so far.
 - Per-Monitor V2 DPI awareness is embedded via `crates/lwe-daemon/lwed.exe.manifest`
@@ -65,10 +69,13 @@ Known gaps (do not report these as new bugs):
 - `lwe-gui` (FR-5.5, FR-5.6) has a working settings window (Library,
   Monitors, Power & Media, Status) and tray menu; Power & Media saves through
   `toml_edit` to preserve comments/unknown fields and then sends `Reload`.
-  Library thumbnails are decoded in the GUI for PNG/JPEG/WebP only; videos and
-  AVIF show labelled placeholder tiles, and the grid is capped at 400 files /
-  depth 4. Tray interactions, the native folder picker, and OS drag-and-drop
-  still need a manual QA pass (see `docs/manual-qa.md`).
+  Library thumbnails use `lwe_media::thumbnail::load_thumbnail`: PNG/JPEG/WebP
+  always decode in-process, and videos/AVIF decode in-process on
+  `video-ffmpeg` builds (the Windows release) or through external
+  `ffmpeg`/`ffprobe` otherwise (labelled placeholder tile when unavailable).
+  The grid is capped at 400 files / depth 4. Tray interactions, the native
+  folder picker, and OS drag-and-drop still need a manual QA pass (see
+  `docs/manual-qa.md`).
 - No code signing, update channel, or updater yet (M3/M4/P2).
 - Power rules are unit-tested and smoke-tested with normal desktop state; live
   fullscreen/lock/display-off/battery transitions still need the M3 manual QA pass.
@@ -170,7 +177,7 @@ feasible.
 - Windows MSVC (VS Build Tools) is the primary path. `windows-gnu` also works,
   but `Cargo.lock` pins `socket2` to `0.6.3` because `0.6.6` does not compile for
   `windows-gnu`. Do not bump that pin without testing the GNU host.
-- A GNU build with `video-ffmpeg` imports ~112 MSYS2 DLLs and only starts when
+- A GNU build with `video-ffmpeg` imports ~113 MSYS2 DLLs and only starts when
   `C:\msys64\mingw64\bin` is on `PATH`. To run the binary on its own, use
   `scripts/bundle-dlls.ps1`; it writes `dist/` with the exes and their DLLs.
   Missing DLLs show up as a Windows `System Error` dialog before `main` runs, so

@@ -429,6 +429,31 @@ unsafe {
         self.external_device
     }
 
+    /// Seek to `seconds` into the stream and flush buffered frames.
+    ///
+    /// Returns `false` when the container cannot seek or the target is not a
+    /// positive finite time; the decoder is then left untouched.
+    pub fn seek_to_seconds(&mut self, seconds: f64) -> bool {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return false;
+        }
+        let Some(stream) = self.ictx.streams().best(ffmpeg::media::Type::Video) else {
+            return false;
+        };
+        let start = stream.start_time().max(0);
+        let time_base = stream.time_base();
+        let numerator = i64::from(time_base.numerator());
+        let denominator = i64::from(time_base.denominator()).max(1);
+        let offset = (seconds * denominator as f64 / numerator.max(1) as f64).round() as i64;
+        let target = start.saturating_add(offset);
+        if self.ictx.seek(target, ..target).is_err() {
+            return false;
+        }
+        self.decoder.flush();
+        self.eof_sent = false;
+        true
+    }
+
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>, MediaError> {
         self.next_frame_with(None, None)
     }

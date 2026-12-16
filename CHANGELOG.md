@@ -12,8 +12,10 @@ All entries here are under `Unreleased` until they land on `main`.
 - Tray icon (FR-5.5) with Show window, Pause, Resume, Open config, Open config
   folder, and Exit; closing the window hides it to the tray.
 - Library tab: native folder picker (`rfd`), add/remove folders, rescan, and a
-  128px thumbnail grid. PNG/JPEG/WebP decode in-process; videos and AVIF extract
-  a frame through `ffmpeg` (placeholder tile when unavailable). Click a tile to
+  128px thumbnail grid. Thumbnails decode through `lwe-media`: PNG/JPEG/WebP
+  in-process, videos and AVIF in-process on `video-ffmpeg` builds (the Windows
+  release) or through external `ffmpeg` otherwise (placeholder tile when
+  unavailable). Click a tile to
   select it and apply it to all monitors or a specific monitor; drag-and-drop a
   file to assign it or a folder to add it to the library. Selected library files
   can be permanently deleted from disk after a confirmation modal; assignments
@@ -25,6 +27,27 @@ All entries here are under `Unreleased` until they land on `main`.
   window and tray icon, embedded into `lwe-gui.exe`, and used by the Windows
   installer and its shortcuts.
 - ADR-0010 documents the GUI stack decision (eframe/egui over Tauri 2).
+
+### Bundled in-process FFmpeg (Windows release, FR-2.1, FR-2.2, FR-5.6)
+
+- `lwe-media` now has a shared `thumbnail` decoder used by `lwe-gui`; videos
+  and AVIF produce real thumbnails in-process when the `video-ffmpeg` feature
+  is enabled (with a forward seek for representative video frames), and the
+  GUI keeps the external `ffmpeg` fallback for default builds.
+- AVIF stills decode in-process through `ffmpeg-next` under `video-ffmpeg`
+  (preserving alpha and colour range/matrix via a filter graph), so AVIF no
+  longer needs an external binary in that build (ADR-0006 addendum).
+- `lwe-gui` gained a `video-ffmpeg` feature; `scripts/bundle-dlls.ps1` and
+  `scripts/package-windows.ps1` now default to building daemon, CLI, and GUI
+  with `video-ffmpeg`, auto-configure MSYS2 FFmpeg paths, and bundle the
+  transitive FFmpeg DLLs. The portable ZIP/installer therefore carry video and
+  AVIF decode plus GUI thumbnails without an external `ffmpeg.exe`.
+- `lwe-cli --features video-ffmpeg` makes `lwe doctor` report the in-process
+  decoder instead of warning that `ffmpeg` is missing from `PATH`.
+- NFR-6's bundled-FFmpeg installer budget moved from ≤ 45 MB to ≤ 60 MB: the
+  MSYS2 FFmpeg codec DLL set is ~187 MB uncompressed, and the Inno Setup
+  installer (`lzma2/max`, solid) measures 51.6 MB. The installer script now
+  uses the tighter `lzma2/max` compression (54.1 MB → 51.6 MB).
 
 ### M3 P0 batch (FR-2.1, FR-2.2, FR-3.3, FR-5.1, FR-5.4, FR-6.1–6.5, FR-7.1)
 

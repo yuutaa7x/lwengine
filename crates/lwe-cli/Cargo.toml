@@ -19,5 +19,10 @@ lwe-core = { workspace = true, features = ["ipc"] }
 serde_json.workspace = true
 tokio.workspace = true
 
+[features]
+# Mirrors the daemon's in-process decoder build: `lwe doctor` stops asking for
+# an external ffmpeg binary when the shipped daemon carries the decoder.
+video-ffmpeg = []
+
 [lints]
 workspace = true

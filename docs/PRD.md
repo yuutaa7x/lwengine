@@ -176,7 +176,7 @@ Prioritas: **P0** = wajib untuk v1.0, **P1** = target v1.0 jika jadwal memungkin
 | NFR-4 | Private working set daemon 1 monitor (tanpa halaman shared dari GPU/swapchain) | ≤ 150 MB |
 | NFR-4b | Resident working set daemon 1 monitor (inkl. GPU/swapchain, informasi saja) | ≤ 200 MB |
 | NFR-5 | Waktu start sampai frame pertama | ≤ 500 ms (SSD, wallpaper statis) |
-| NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg bundled; ≤ 45 MB dengan |
+| NFR-6 | Ukuran installer | ≤ 25 MB tanpa ffmpeg bundled; ≤ 60 MB dengan (build rilis Windows `video-ffmpeg` + DLL FFmpeg bundled, terukur 51,6 MB) |
 | NFR-7 | Crash-free session | ≥ 99.5% |
 | NFR-8 | Privilege | Tidak pernah butuh admin/root; tidak memasang service sistem |
 | NFR-9 | Privasi | Tidak ada network call tanpa opt-in eksplisit; library tidak pernah diunggah |

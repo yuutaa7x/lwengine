@@ -82,7 +82,7 @@ if (-not $iscc) {
         "C:\Program Files\Inno Setup 6\ISCC.exe",
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
     )) {
-        if (Test-Path $candidate) { $iscc = Get-Item $candidate; break }
+        if (Test-Path $candidate) { $iscc = $candidate; break }
     }
 }
 if (-not $iscc) {
@@ -92,6 +92,6 @@ if (-not $iscc) {
 }
 
 $iss = Join-Path $root "packaging\windows\lwengine.iss"
-& $iscc.Source "/DAppVersion=$Version" $iss
+& $iscc "/DAppVersion=$Version" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 "installer EXE: $(Join-Path $packageDir "LWEngine-$Version-windows-x64-setup.exe")"

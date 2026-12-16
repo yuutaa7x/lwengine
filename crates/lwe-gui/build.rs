@@ -50,8 +50,7 @@ FILETYPE 0x1\n\
   }}\n\
 }}\n"
     );
-    std::fs::write(&rc_path, rc_content)
-        .expect("writing the icon resource script");
+    std::fs::write(&rc_path, rc_content).expect("writing the icon resource script");
 
     let compiled = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         ["rc.exe", "rc"].into_iter().any(|program| {

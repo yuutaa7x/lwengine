@@ -252,6 +252,11 @@ impl Default for GUIDaemon {
         menu.append(&open_config_item)
             .expect("failed to append open config");
 
+        // Open Config Folder
+        let open_config_folder_item = MenuItem::new("Open Config Folder", true, None);
+        menu.append(&open_config_folder_item)
+            .expect("failed to append open config folder");
+
         // Predefined separator
         menu.append(&PredefinedMenuItem::separator())
             .expect("failed to append separator");
@@ -313,8 +318,11 @@ impl App for GUIDaemon {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect()
         });
-        for path in &dropped {
-            self.dropped_files.push(path.clone());
+        if !dropped.is_empty() {
+            // Add dropped files to recent list
+            for path in &dropped {
+                self.dropped_files.push(path.clone());
+            }
         }
         if !dropped.is_empty() {
             ctx.input(|_| {}); // consume event to reset drop state
@@ -355,6 +363,9 @@ impl App for GUIDaemon {
             }
             if ui.button("Resume").clicked() {
                 self.ipc_tx.send(IpcRequest::Resume).ok();
+            }
+            if ui.button("Start Minimized").clicked() {
+                // TODO: toggle start_minimized setting
             }
             if ui.button("Reload").clicked() {
                 self.ipc_tx.send(IpcRequest::Reload).ok();

@@ -787,6 +787,7 @@ const AUTOSTART_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run
 const AUTOSTART_VALUE: &str = "LWEngine";
 
 /// Path to `lwed.exe` next to the running `lwe.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn lwed_path() -> anyhow::Result<std::path::PathBuf> {
     let exe = std::env::current_exe().context("resolving the current executable")?;
     let dir = exe

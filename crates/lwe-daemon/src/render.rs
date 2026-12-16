@@ -590,6 +590,7 @@ pub fn run(
         waker,
     };
 
+    #[cfg(windows)]
     state.adopt_stale_backup();
     state.attach_pending();
     state.publish();

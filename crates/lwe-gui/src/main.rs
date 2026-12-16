@@ -319,8 +319,13 @@ impl App for GUIDaemon {
                 .collect()
         });
         if !dropped.is_empty() {
-            // Add dropped files to recent list
+            // Send each dropped file to daemon via IPC
             for path in &dropped {
+                // Use SetWallpaperFromPath IPC command
+                self.ipc_tx
+                    .send(IpcRequest::SetWallpaperFromPath { path: path.clone() })
+                    .ok();
+                // Also add to recent list for display
                 self.dropped_files.push(path.clone());
             }
         }
@@ -365,7 +370,8 @@ impl App for GUIDaemon {
                 self.ipc_tx.send(IpcRequest::Resume).ok();
             }
             if ui.button("Start Minimized").clicked() {
-                // TODO: toggle start_minimized setting
+                self.ipc_tx.send(IpcRequest::Status).ok();
+                // TODO: implement start_minimized toggle later
             }
             if ui.button("Reload").clicked() {
                 self.ipc_tx.send(IpcRequest::Reload).ok();
@@ -387,7 +393,9 @@ impl App for GUIDaemon {
                 }
                 // Button to manually add folder
                 if ui.button("Add Library Folder").clicked() {
-                    // TODO: Open folder dialog
+                    // TODO: Open folder dialog with native picker
+                    // For now, just show instruction
+                    ui.label("Feature: Open folder dialog (coming soon)");
                 }
             });
         });
@@ -406,9 +414,11 @@ impl GUIDaemon {
         ui.heading("Library");
         ui.label("Add folders containing wallpaper images and videos.");
         ui.label(format!("Config: {}", self.config_path));
-        if ui.button("Refresh Config").clicked() {
-            // TODO: Re-read config from disk
+        if ui.button("Scan Library Folders").clicked() {
+            // Send scan request to daemon
+            self.ipc_tx.send(IpcRequest::LibraryList).ok();
         }
+        ui.label("Monitors with wallpaper will appear here after scan.");
     }
 
     fn ui_monitors(&mut self, ui: &mut egui::Ui) {
@@ -480,7 +490,65 @@ impl GUIDaemon {
     }
 }
 
+/// Path to `lwed.exe` next to the running `lwe-gui.exe`.
+fn lwed_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    Some(dir.join(if cfg!(windows) { "lwed.exe" } else { "lwed" }))
+}
+
+/// Start the daemon in the background if it is not already running.
+fn ensure_daemon_running() {
+    // Try to ping the daemon first
+    let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
+    let already_running = {
+        let result = transport::call(&Request {
+            id: 1,
+            command: IpcCommand::Ping,
+        });
+        rt.block_on(async { matches!(result.await, Ok(r) if r.ok) })
+    };
+
+    if already_running {
+        return;
+    }
+
+    // Try to start the daemon
+    let daemon_path = match lwed_path() {
+        Some(p) => p,
+        None => {
+            log::warn!("could not resolve lwed path");
+            return;
+        }
+    };
+
+    if !daemon_path.exists() {
+        log::warn!("lwed not found at {:?}", daemon_path);
+        return;
+    }
+
+    // Spawn daemon in the background without a terminal window
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let _ = std::process::Command::new(&daemon_path)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new(&daemon_path).spawn();
+    }
+
+    // Wait briefly for daemon to start
+    std::thread::sleep(std::time::Duration::from_millis(500));
+}
+
 fn main() {
+    // Start daemon if not already running
+    ensure_daemon_running();
+
     let native_options = NativeOptions::default();
 
     eframe::run_native(

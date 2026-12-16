@@ -233,16 +233,16 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 ## M3 — Windows Beta
 
 **Goal:** bisa dipakai orang lain tanpa compile sendiri.
-**Status:** ✅ selesai M3 — GUI aplikasi lwe-gui di-build; tray icon dengan Pause/Resume/Open Config/Exit, tabbed settings window (Library, Monitors, Power & Media, Status), drag-and-drop file handling dengan thumbnail preview 128×128, dan IPC integrasi ke daemon lwe-core. Semua item P0 FR tercover. Sisa: installer per-user MSI/EXE (skrip packaging sudah siap, Inno Setup 6 butuh dipasang), docs troubleshooting WorkerW, beta channel build bertanda tangan.
+**Status:** 🔄 berjalan — M3 P0 batch mendarat 2026-12-16. GUI `lwe-gui` sudah berfungsi (FR-5.5, FR-5.6): jendela tab Library, Monitors, Power & Media, Status; tray icon dengan menu Show window/Pause/Resume/Open config/Open config folder/Exit; folder picker native (`rfd`); grid thumbnail 128px dari folder library (video dan AVIF berupa tile placeholder); drag-and-drop file (langsung assign) dan folder (tambah ke library); Power & Media menulis `config.toml` lewat `toml_edit` (komentar dan field tak dikenal dipertahankan) lalu mengirim `Reload`; `--minimized` untuk mulai di tray; auto-start `lwed` jika belum berjalan. Smoke test manual di Windows 11 (satu monitor 1920x1200, AMD iGPU): koneksi IPC, daftar folder, scan + thumbnail PNG, pilih tile + apply ke semua monitor (`lwe get` cocok). Sisa: installer per-user MSI/EXE (skrip siap, Inno Setup 6 belum terpasang), docs troubleshooting WorkerW, beta channel bertanda tangan, QA manual live power rules, dan QA manual tray/folder picker/drag-and-drop.
 
 **Deliverables**
 
 - [x] Power rules: pause fullscreen, session lock, battery threshold; state machine yang teruji + wiring backend/daemon (dites unit; QA live pending).
-- [x] Autostart per-user (tanpa admin) lewat Run key (`lwe autostart on|off|status`); opsi "start minimized" belum ada (tray belum ada).
+- [x] Autostart per-user (tanpa admin) lewat Run key (`lwe autostart on|off|status`); `lwe-gui --minimized` mulai tersembunyi di tray (autostart GUI belum disambungkan ke flag ini).
 - [x] Supervisor + restart backoff (maks 5x/menit) + fallback ke gambar statis.
 - [ ] Installer per-user (MSI/EXE) + portable ZIP; uninstall bersih. *Skrip packaging sudah ada (`scripts/package-windows.ps1`, `packaging/windows/lwengine.iss`); portable ZIP bisa dibuat, EXE butuh Inno Setup 6 yang belum terpasang di mesin uji.*
 - [x] `lwe doctor` lengkap (adapter, compositor, permissions, ffmpeg, attach); `lwe logs`; `lwe get`; file log terotasi.
-- [ ] Tray icon minimal (pause/resume/keluar/buka config).
+- [x] Tray icon minimal (pause/resume/keluar/buka config) + GUI settings `lwe-gui` (FR-5.5, FR-5.6); smoke test manual lolos, QA manual tray/folder-picker/drag-drop masih dicatat di `docs/manual-qa.md`.
 - [ ] Beta channel: build bertanda tangan hash, changelog, issue template.
 - [ ] Docs: quickstart Windows, config reference, troubleshooting WorkerW (quickstart sudah diperbarui; troubleshooting WorkerW belum).
 
@@ -362,7 +362,8 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 | FR-4.7–4.8 | M5 (prototipe) → v1.x |
 | FR-5.1–5.3 | M1 |
 | FR-5.4–5.5 | M3/M4 |
-| FR-5.6–5.7 | v1.x |
+| FR-5.6 | M3 (minimal) → v1.x (lengkap) |
+| FR-5.7 | v1.x |
 | FR-6.1–6.5 | M3 |
 | FR-6.6–6.7 | M6 |
 | FR-7.1 | M3 |

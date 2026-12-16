@@ -1,56 +1,58 @@
 # Quickstart: GUI Application (lwe-gui)
 
-M3 scope. GUI application for LWEngine wallpaper engine using eframe/egui.
+GUI aplikasi LWEngine (eframe/egui) untuk mengatur wallpaper di atas daemon `lwed`.
 
-## Installation
+## Menjalankan
 
-Build and run the GUI binary:
+Build dan jalankan GUI:
 
 ```bash
 cargo run -p lwe-gui
 ```
 
-Requires a running `lwed` daemon. Start it first:
+GUI akan otomatis menjalankan `lwed` jika daemon belum berjalan (binary `lwed`
+dicari di folder yang sama dengan `lwe-gui`). Untuk mulai tersembunyi di tray:
 
 ```bash
-cargo run -p lwe-daemon -- --verbose
+cargo run -p lwe-gui -- --minimized
 ```
 
-## Starting the GUI
+Menutup jendela hanya menyembunyikannya ke tray; wallpaper tetap dirender.
+Pilih **Exit** di menu tray untuk keluar.
 
-Run `cargo run -p lwe-gui` to open the native Rust GUI window.
+## Tab
 
-The window has a top bar with tabs:
+- **Library** — tambah/hapus folder library (folder picker native), scan ulang,
+  dan grid thumbnail 128px. Gambar PNG/JPEG/WebP di-decode langsung; video dan
+  AVIF mengambil satu frame lewat `ffmpeg` (placeholder bila `ffmpeg` tidak ada).
+  Klik tile untuk memilih, lalu **Apply to all monitors** atau **Apply to selected
+  monitor**.
+- **Monitors** — pilih target monitor, assign wallpaper terpilih, atau clear
+  assignment per monitor / default.
+- **Power & Media** — ubah `pause_on_fullscreen`, `pause_on_battery_below`,
+  `max_height`, dan `hw_decode`. **Save & Reload** menulis `config.toml` lewat
+  `toml_edit` (komentar dan field tak dikenal dipertahankan) lalu mengirim
+  `Reload` ke daemon.
+- **Status** — status daemon, adapter, uptime, jumlah wallpaper, frame drop,
+  waktu frame GPU, dan path config.
 
-- **Library** — manage wallpaper folders
-- **Monitors** — per-monitor assignment
-- **Power & Media** — power rules and media settings
-- **Status** — daemon status and statistics
+## Drag-and-drop
 
-## Using Drag-and-Drop
+Drop file gambar/video ke jendela GUI untuk langsung meng-assign-nya ke target
+terpilih (default: semua monitor), atau drop folder untuk menambahkannya ke
+library.
 
-Drag an image file (PNG, JPEG, WebP) from your file browser and drop it onto the GUI window.
+## Tray icon
 
-The wallpaper is assigned immediately, and a 128×128 thumbnail preview is shown.
+Menu klik kanan tray:
 
-## Tray Icon
+- **Show window**
+- **Pause** / **Resume**
+- **Open config** / **Open config folder**
+- **Exit**
 
-The application also runs in the system tray with a right-click menu:
+## Catatan
 
-- **Pause** — stop rendering
-- **Resume** — resume rendering
-- **Open Config** — open the config file location
-- **Exit** — close the application
-
-## Stopping
-
-Close the GUI window or right-click the tray icon → **Exit** to shut down cleanly.
-
-## Quality Gates
-
-All workspace checks pass:
-
-- `cargo check --workspace`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- `cargo fmt --all --check`
+- Tray interactions, native folder picker, dan OS drag-and-drop masih perlu QA
+  manual (lihat `docs/manual-qa.md`).
+- Thumbnail grid dibatasi 400 file dan kedalaman folder 4.

@@ -22,8 +22,8 @@ Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 > `lwe set video:<file> --all`, `lwe set shader:plasma`, `lwe get`,
 > `lwe pause` / `lwe resume`, `lwe autostart on|off|status`, `lwe status --json`,
 > `lwe doctor`, dan `cargo run -p lwe-render --example gradient`.
-> Power rules (fullscreen, lock, display off, battery), supervisor, dan skrip
-> packaging sudah ada; tray dan GUI belum.
+> Power rules (fullscreen, lock, display off, battery), supervisor, skrip
+> packaging, serta tray icon dan GUI `lwe-gui` sudah ada (`cargo run -p lwe-gui`).
 
 ---
 

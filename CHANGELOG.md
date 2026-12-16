@@ -6,17 +6,20 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ### GUI application (FR-5.6, FR-5.7, P1)
 
-- New crate `lwe-gui` (binary `lwe-gui`) using eframe/egui for native Rust GUI.
-  The GUI has a tabbed settings window (Library, Monitors, Power & Media, Status)
-  and a system tray icon with menu (Pause, Resume, Open Config, Exit).
+- `lwe-gui` is now a working settings window (FR-5.6) backed by the daemon IPC:
+  Library, Monitors, Power & Media, and Status tabs refresh automatically, and
+  the GUI starts `lwed` if it is not running. `--minimized` starts in the tray.
+- Tray icon (FR-5.5) with Show window, Pause, Resume, Open config, Open config
+  folder, and Exit; closing the window hides it to the tray.
+- Library tab: native folder picker (`rfd`), add/remove folders, rescan, and a
+  128px thumbnail grid. PNG/JPEG/WebP decode in-process; videos and AVIF extract
+  a frame through `ffmpeg` (placeholder tile when unavailable). Click a tile to
+  select it and apply it to all monitors or a specific monitor; drag-and-drop a
+  file to assign it or a folder to add it to the library.
+- Power & Media tab edits `[general]` and `[media]` and writes `config.toml`
+  through `toml_edit`, preserving comments and unknown fields, then sends
+  `Reload`. Values are validated before the file is replaced.
 - ADR-0010 documents the GUI stack decision (eframe/egui over Tauri 2).
-- `lwe-gui` added to workspace members; builds and runs on Windows with
-  `cargo run -p lwe-gui`.
-- Tray icon uses `tray-icon` 0.24 with `muda` menu (Pause/Resume/Open Config/Exit).
-- IPC integration with daemon: `lwe get`, `pause`, `resume`, `reload`, and status requests.
-- Drag-and-drop file handling: drop images/videos on the GUI to set wallpapers, with IPC notification to the daemon.
-- Thumbnail preview: dropped files are cached as 128×128 thumbnails and displayed in the UI.
-- Preview thumbnails implemented.
 
 ### M3 P0 batch (FR-2.1, FR-2.2, FR-3.3, FR-5.1, FR-5.4, FR-6.1–6.5, FR-7.1)
 

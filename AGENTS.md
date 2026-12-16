@@ -8,7 +8,7 @@ Read order: this file → `docs/PRD.md` (requirements, IDs) → `docs/ROADMAP.md
 
 ## 1. What this project is
 
-A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Two binaries: `lwed` (daemon, owns displays and render loop) and `lwe` (CLI client, talks over local IPC). A GUI is planned, not present.
+A live wallpaper engine in Rust. Wallpapers render behind desktop icons and windows: Windows 10/11 first, then Linux X11, then Wayland (wlroots, then GNOME/KDE). Three binaries: `lwed` (daemon, owns displays and render loop), `lwe` (CLI client, talks over local IPC), and `lwe-gui` (eframe/egui settings window and tray icon, also an IPC client).
 
 **Current state: M2 done (2026-12-16); M3 in progress.** The 4K60 mid-range GPU check moved to M4 because the test machine cannot run 4K60. The workspace builds and runs: config,
 logging, path resolution, IPC (named pipe / Unix socket), CLI, `doctor`, and two
@@ -62,7 +62,14 @@ Known gaps (do not report these as new bugs):
 - Windows installer EXE is not built in CI yet: `scripts/package-windows.ps1`
   produces the portable ZIP and compiles `packaging/windows/lwengine.iss` with
   Inno Setup 6 when `iscc` is installed. Inno Setup is not on the test machine.
-- No tray icon, GUI, code signing, update channel, or updater yet (M3/M4/P2).
+- `lwe-gui` (FR-5.5, FR-5.6) has a working settings window (Library,
+  Monitors, Power & Media, Status) and tray menu; Power & Media saves through
+  `toml_edit` to preserve comments/unknown fields and then sends `Reload`.
+  Library thumbnails are decoded in the GUI for PNG/JPEG/WebP only; videos and
+  AVIF show labelled placeholder tiles, and the grid is capped at 400 files /
+  depth 4. Tray interactions, the native folder picker, and OS drag-and-drop
+  still need a manual QA pass (see `docs/manual-qa.md`).
+- No code signing, update channel, or updater yet (M3/M4/P2).
 - Power rules are unit-tested and smoke-tested with normal desktop state; live
   fullscreen/lock/display-off/battery transitions still need the M3 manual QA pass.
 

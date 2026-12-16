@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime};
 use lwe_core::assignment;
 use lwe_core::config::{Config, Fit, HwDecode, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
+use lwe_core::policy::{self, PauseReason, PlaybackState, PowerPolicy};
 use lwe_core::resolve::resolve_locator;
 use lwe_media::image::load_image_capped;
 use lwe_media::video::{self, HwAccel, VideoDecoder, VideoFrame, VideoInfo};
@@ -109,6 +110,8 @@ pub struct Snapshot {
     pub startup_ms: Option<f32>,
     /// Set when the render thread could not start.
     pub renderer_error: Option<String>,
+    /// GPU adapter name reported by the backend (FR-5.4).
+    pub adapter: Option<String>,
 }
 
 /// Wakes the render thread when a wallpaper load finishes.
@@ -534,7 +537,7 @@ impl Drop for VideoPlayback {
 pub fn run(
     config: Config,
     config_path: PathBuf,
-    commands: Receiver<Command>,
+    commands: Arc<Mutex<Receiver<Command>>>,
     loads: Sender<LoadJob>,
     snapshot: Arc<Mutex<Snapshot>>,
     boot: Instant,
@@ -552,6 +555,7 @@ pub fn run(
 
     let backend = lwe_platform::detect().map_err(|error| error.to_string())?;
     tracing::info!(backend = backend.name(), "render backend ready");
+    let adapter = backend.adapter_name();
 
     let mut state = State {
         backend,
@@ -568,6 +572,10 @@ pub fn run(
         videos: HashMap::new(),
         shader_files: HashMap::new(),
         paused: false,
+        manual_pause: false,
+        pause_reason: None,
+        adapter,
+        last_policy: Instant::now() - Duration::from_secs(1),
         last_hot_reload: Instant::now(),
         last_publish: Instant::now(),
         next_frame: Instant::now(),
@@ -588,7 +596,11 @@ pub fn run(
     state.reload_assignments();
 
     loop {
-        match state.commands.try_recv() {
+        let received = match state.commands.lock() {
+            Ok(receiver) => receiver.try_recv(),
+            Err(_) => break,
+        };
+        match received {
             Ok(Command::Shutdown) => break,
             Ok(command) => state.handle(command),
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -619,6 +631,9 @@ pub fn run(
             }
         }
         state.hot_reload();
+        if state.last_policy.elapsed() >= Duration::from_millis(500) {
+            state.refresh_policy();
+        }
 
         if state.last_publish.elapsed() >= Duration::from_millis(500) {
             state.publish();
@@ -684,7 +699,7 @@ struct State {
     config_dir: PathBuf,
     /// Where still images are prepared for the OS desktop wallpaper.
     wallpaper_file: PathBuf,
-    commands: Receiver<Command>,
+    commands: Arc<Mutex<Receiver<Command>>>,
     loads: Sender<LoadJob>,
     snapshot: Arc<Mutex<Snapshot>>,
     attached: BTreeMap<MonitorId, SurfaceHandle>,
@@ -696,7 +711,14 @@ struct State {
     pending_loads: usize,
     videos: HashMap<MonitorId, VideoPlayback>,
     shader_files: HashMap<MonitorId, (PathBuf, SystemTime)>,
+    /// Effective pause state (manual or power rule).
     paused: bool,
+    /// Whether the user asked to pause (`lwe pause`).
+    manual_pause: bool,
+    /// Why rendering is paused right now, for logs.
+    pause_reason: Option<PauseReason>,
+    adapter: Option<String>,
+    last_policy: Instant,
     last_hot_reload: Instant,
     last_publish: Instant,
     next_frame: Instant,
@@ -752,6 +774,7 @@ impl State {
             Command::Config(config) => {
                 self.config = *config;
                 self.reload_assignments();
+                self.refresh_policy();
             }
             Command::Apply {
                 targets,
@@ -840,57 +863,8 @@ impl State {
                 self.release_desktop_wallpaper();
             }
             Command::SetPaused(paused) => {
-                if self.paused != paused {
-                    self.paused = paused;
-                    tracing::info!(paused, "rendering state changed");
-                    if paused {
-                        for monitor in self.attached.keys().cloned().collect::<Vec<_>>() {
-                            self.release_video_presenter_for(&monitor);
-                        }
-                        self.videos.clear();
-                        self.renderer.detach_all();
-                        self.release_gpu_if_unused();
-                    } else {
-                        let monitors: Vec<MonitorId> = self.cache.keys().cloned().collect();
-                        for monitor in monitors {
-                            let Some(cached) = self.cache.get(&monitor) else {
-                                continue;
-                            };
-                            let loaded = Arc::clone(&cached.loaded);
-                            match loaded.as_ref() {
-                                Loaded::Shader { .. } => self.upload(&monitor),
-                                Loaded::Video { path, info } => {
-                                    let native = self.backend.capabilities().native_video_presenter;
-                                    if !native {
-                                        if let Some(handle) = self.attached.get(&monitor).copied() {
-                                            self.ensure_gpu_target(&monitor, handle);
-                                        }
-                                    }
-                                    self.videos.insert(
-                                        monitor.clone(),
-                                        VideoPlayback::spawn(
-                                            &monitor,
-                                            path.clone(),
-                                            {
-                                                let mut spawn_info = info.clone();
-                                                if native && spawn_info.hwaccel.is_some() {
-                                                    spawn_info.hwaccel = Some("d3d11va");
-                                                }
-                                                spawn_info
-                                            },
-                                            if native {
-                                                self.backend.native_video_device()
-                                            } else {
-                                                self.renderer.raw_d3d12_device()
-                                            },
-                                        ),
-                                    );
-                                }
-                                Loaded::Image { .. } => {}
-                            }
-                        }
-                    }
-                }
+                self.manual_pause = paused;
+                self.refresh_policy();
             }
             Command::Shutdown => {}
         }
@@ -1160,6 +1134,7 @@ impl State {
         }
     }
 
+    #[cfg(windows)]
     fn adopt_stale_backup(&mut self) {
         if let Some(backup) = lwe_platform::win32::wallpaper_backup_file() {
             self.backend.restore_desktop_wallpaper_on_exit(Some(backup));
@@ -1381,6 +1356,80 @@ impl State {
         }
     }
 
+    /// Re-evaluate the pause policy from the observed environment (FR-6.2–6.4).
+    fn refresh_policy(&mut self) {
+        self.last_policy = Instant::now();
+        let mut env = self.backend.environment();
+        env.manual_pause = self.manual_pause;
+        let policy = PowerPolicy {
+            pause_on_fullscreen: self.config.general.pause_on_fullscreen,
+            pause_on_battery_below: self.config.general.pause_on_battery_below,
+        };
+        let reason = match policy::decide(&env, &policy) {
+            PlaybackState::Playing => None,
+            PlaybackState::Paused { reason } => Some(reason),
+        };
+        self.apply_pause_state(reason);
+    }
+
+    /// Apply a new effective pause state, tearing down or restoring content.
+    fn apply_pause_state(&mut self, reason: Option<PauseReason>) {
+        let paused = reason.is_some();
+        if self.paused == paused && self.pause_reason == reason {
+            return;
+        }
+        self.paused = paused;
+        self.pause_reason = reason;
+        tracing::info!(paused, ?reason, "rendering state changed");
+        if paused {
+            for monitor in self.attached.keys().cloned().collect::<Vec<_>>() {
+                self.release_video_presenter_for(&monitor);
+            }
+            self.videos.clear();
+            self.renderer.detach_all();
+            self.release_gpu_if_unused();
+        } else {
+            let monitors: Vec<MonitorId> = self.cache.keys().cloned().collect();
+            for monitor in monitors {
+                let Some(cached) = self.cache.get(&monitor) else {
+                    continue;
+                };
+                let loaded = Arc::clone(&cached.loaded);
+                match loaded.as_ref() {
+                    Loaded::Shader { .. } => self.upload(&monitor),
+                    Loaded::Video { path, info } => {
+                        let native = self.backend.capabilities().native_video_presenter;
+                        if !native {
+                            if let Some(handle) = self.attached.get(&monitor).copied() {
+                                self.ensure_gpu_target(&monitor, handle);
+                            }
+                        }
+                        self.videos.insert(
+                            monitor.clone(),
+                            VideoPlayback::spawn(
+                                &monitor,
+                                path.clone(),
+                                {
+                                    let mut spawn_info = info.clone();
+                                    if native && spawn_info.hwaccel.is_some() {
+                                        spawn_info.hwaccel = Some("d3d11va");
+                                    }
+                                    spawn_info
+                                },
+                                if native {
+                                    self.backend.native_video_device()
+                                } else {
+                                    self.renderer.raw_d3d12_device()
+                                },
+                            ),
+                        );
+                    }
+                    Loaded::Image { .. } => {}
+                }
+            }
+        }
+    }
+
     /// Re-read shader files once a second so edits show up without a restart.
     fn hot_reload(&mut self) {
         if self.last_hot_reload.elapsed() < Duration::from_secs(1) {
@@ -1450,6 +1499,7 @@ impl State {
             gpu_frame_max_ms: self.renderer.gpu_frame_worst_ms(),
             startup_ms: self.startup_ms,
             renderer_error: None,
+            adapter: self.adapter.clone(),
         };
     }
 }

@@ -1565,7 +1565,14 @@ fn build_tray() -> Option<(TrayIcon, TrayMenuIds)> {
         return None;
     }
 
-    let icon = match tray_icon::Icon::from_rgba(app_icon(), ICON_SIZE, ICON_SIZE) {
+    let (rgba, width, height) = match app_icon() {
+        Ok(icon) => icon,
+        Err(error) => {
+            eprintln!("lwe-gui: {error}");
+            return None;
+        }
+    };
+    let icon = match tray_icon::Icon::from_rgba(rgba, width, height) {
         Ok(icon) => icon,
         Err(error) => {
             eprintln!("lwe-gui: cannot create the tray icon image: {error}");
@@ -1587,24 +1594,23 @@ fn build_tray() -> Option<(TrayIcon, TrayMenuIds)> {
     }
 }
 
-/// Edge of the generated window/tray icon, in pixels.
-const ICON_SIZE: u32 = 32;
+/// Edge of the window/tray icon, in pixels.
+const ICON_SIZE: u32 = 64;
 
-/// A small gradient square used as the window and tray icon, so the binary
-/// ships without an image asset.
-fn app_icon() -> Vec<u8> {
-    let mut rgba = Vec::with_capacity((ICON_SIZE * ICON_SIZE * 4) as usize);
-    for y in 0..ICON_SIZE {
-        for x in 0..ICON_SIZE {
-            let nx = x as f32 / (ICON_SIZE - 1) as f32;
-            let ny = y as f32 / (ICON_SIZE - 1) as f32;
-            let r = (0x1f as f32 + nx * 0x45 as f32) as u8;
-            let g = (0x5a as f32 + ny * 0x7a as f32) as u8;
-            let b = 0xe6;
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
-    }
-    rgba
+/// Bundled LWEngine logo (also shipped as `assets/lwengine.ico` for Windows).
+const LOGO_PNG: &[u8] = include_bytes!("../../../assets/lwengine.png");
+
+/// Decode the bundled logo and resize it to a window/tray icon's RGBA pixels.
+fn app_icon() -> Result<(Vec<u8>, u32, u32), String> {
+    let decoded = ::image::load_from_memory(LOGO_PNG)
+        .map_err(|error| format!("cannot decode the bundled logo: {error}"))?;
+    let resized = decoded.resize_exact(
+        ICON_SIZE,
+        ICON_SIZE,
+        ::image::imageops::FilterType::Lanczos3,
+    );
+    let rgba = resized.to_rgba8();
+    Ok((rgba.into_raw(), ICON_SIZE, ICON_SIZE))
 }
 
 /// Scale `size` down (never up) so it fits inside `bound`, keeping aspect.
@@ -1790,11 +1796,17 @@ fn main() {
         eprintln!("lwe-gui: {error}");
     }
 
-    let icon_rgba = app_icon();
+    let (icon_rgba, icon_width, icon_height) = match app_icon() {
+        Ok(icon) => icon,
+        Err(error) => {
+            eprintln!("lwe-gui: {error}");
+            std::process::exit(1);
+        }
+    };
     let icon = egui::IconData {
         rgba: icon_rgba,
-        width: ICON_SIZE,
-        height: ICON_SIZE,
+        width: icon_width,
+        height: icon_height,
     };
     let options = NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1889,10 +1901,14 @@ mod tests {
 
     #[test]
     fn app_icon_has_rgba_bytes_for_every_pixel() {
-        let icon = app_icon();
-        assert_eq!(icon.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
+        let (icon, width, height) = app_icon().expect("bundled logo must decode");
+        assert_eq!((width, height), (ICON_SIZE, ICON_SIZE));
+        assert_eq!(icon.len(), (width * height * 4) as usize);
         let (pixels, rest) = icon.as_chunks::<4>();
         assert!(rest.is_empty());
+        // The logo is white lettering on a solid black square.
         assert!(pixels.iter().all(|pixel| pixel[3] == 255));
+        assert!(pixels.iter().any(|pixel| pixel[0] == 255));
+        assert!(pixels.iter().any(|pixel| pixel[0] == 0));
     }
 }

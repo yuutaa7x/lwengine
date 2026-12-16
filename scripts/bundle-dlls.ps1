@@ -1,5 +1,6 @@
-# Copy `lwed.exe` and `lwe.exe` into a folder together with every MSYS2 DLL
-# they need, so the binaries run without `C:\msys64\mingw64\bin` on PATH.
+# Copy `lwed.exe`, `lwe.exe`, `lwe-gui.exe`, and the app icon into a folder
+# together with every MSYS2 DLL they need, so the binaries run without
+# `C:\msys64\mingw64\bin` on PATH.
 #
 # The GNU build links FFmpeg with `--features video-ffmpeg`, which imports
 # ~110 DLLs (FFmpeg plus its codec stack). Windows finds them only next to the
@@ -27,6 +28,8 @@ Push-Location $root
 try {
     & cargo build --release -p lwe-daemon -p lwe-cli @featureArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+    & cargo build --release -p lwe-gui
+    if ($LASTEXITCODE -ne 0) { throw "cargo build of lwe-gui failed" }
 } finally {
     Pop-Location
 }
@@ -50,6 +53,7 @@ foreach ($exe in $exes) {
     if (-not (Test-Path $exe)) { throw "missing $exe; build it first" }
     Copy-Item $exe $out -Force
 }
+Copy-Item (Join-Path $root "assets\lwengine.ico") $out -Force
 
 # Breadth-first: resolve every import from the MSYS2 bin folder. DLLs that are
 # not there are Windows system DLLs and must not be copied.

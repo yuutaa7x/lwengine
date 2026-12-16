@@ -21,6 +21,9 @@ All entries here are under `Unreleased` until they land on `main`.
 - Power & Media tab edits `[general]` and `[media]` and writes `config.toml`
   through `toml_edit`, preserving comments and unknown fields, then sends
   `Reload`. Values are validated before the file is replaced.
+- App logo (`assets/lwengine.png`, `assets/lwengine.ico`) is used for the
+  window and tray icon, embedded into `lwe-gui.exe`, and used by the Windows
+  installer and its shortcuts.
 - ADR-0010 documents the GUI stack decision (eframe/egui over Tauri 2).
 
 ### M3 P0 batch (FR-2.1, FR-2.2, FR-3.3, FR-5.1, FR-5.4, FR-6.1–6.5, FR-7.1)

@@ -51,21 +51,23 @@ Copy-Item (Join-Path $dist "*") $staging -Recurse -Force
 $readme = @"
 LWEngine $Version (Windows x64, portable)
 
-Run lwed.exe to start the daemon, then use lwe.exe for control:
+Run lwe-gui.exe to open the settings window; it starts lwed.exe automatically.
+The CLI lwe.exe controls the running daemon:
   lwe status
   lwe set image:C:\path\to\wallpaper.png --all
   lwe config show
   lwe doctor
 
-The GUI application `lwe-gui.exe` provides a native Rust interface for managing wallpaper settings:
-  - Drag-and-drop images onto the window to set wallpapers
-  - Thumbnail previews of dropped files
-  - Tray icon with Pause/Resume/Open Config/Exit
-  - Tabbed settings window (Library, Monitors, Power & Media, Status)
+The GUI application lwe-gui.exe provides a native Rust interface for managing wallpaper settings:
+  - Library tab: folder picker, thumbnail grid (video/AVIF via ffmpeg), apply or delete files
+  - Monitors tab: per-monitor assignment
+  - Power & Media tab: edit power rules and media settings
+  - Status tab: live daemon diagnostics
+  - Drag-and-drop files or folders onto the window
+  - Tray icon with Show window, Pause/Resume, Open config, Open config folder, Exit
 
 No installer and no admin rights are needed. To start automatically at login:
   lwe autostart on
-  lwe-gui
 "@
 Set-Content -Path (Join-Path $staging "README.txt") -Value $readme -Encoding ASCII
 if (Test-Path $portablePath) { Remove-Item -Force $portablePath }

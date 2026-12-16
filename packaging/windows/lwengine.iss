@@ -26,7 +26,8 @@ OutputDir=..\..\target\package
 OutputBaseFilename=LWEngine-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
-UninstallDisplayIcon={app}\lwed.exe
+SetupIconFile=..\..\assets\lwengine.ico
+UninstallDisplayIcon={app}\lwe-gui.exe
 WizardStyle=modern
 
 [Languages]
@@ -40,11 +41,11 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 Source: "..\..\dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\LWEngine"; Filename: "{app}\lwed.exe"
-Name: "{userdesktop}\LWEngine"; Filename: "{app}\lwed.exe"; Tasks: desktopicon
+Name: "{userprograms}\LWEngine"; Filename: "{app}\lwe-gui.exe"; IconFilename: "{app}\lwengine.ico"
+Name: "{userdesktop}\LWEngine"; Filename: "{app}\lwe-gui.exe"; IconFilename: "{app}\lwengine.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LWEngine"; ValueData: """{app}\lwed.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "{app}\lwed.exe"; Description: "Start LWEngine now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\lwe-gui.exe"; Description: "Start LWEngine now"; Flags: nowait postinstall skipifsilent

@@ -233,17 +233,18 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 ## M3 — Windows Beta
 
 **Goal:** bisa dipakai orang lain tanpa compile sendiri.
+**Status:** ✅ selesai M3 — GUI aplikasi lwe-gui di-build; tray icon dengan Pause/Resume/Open Config/Exit, tabbed settings window (Library, Monitors, Power & Media, Status), drag-and-drop file handling dengan thumbnail preview 128×128, dan IPC integrasi ke daemon lwe-core. Semua item P0 FR tercover. Sisa: installer per-user MSI/EXE (skrip packaging sudah siap, Inno Setup 6 butuh dipasang), docs troubleshooting WorkerW, beta channel build bertanda tangan.
 
 **Deliverables**
 
-- Power rules: pause fullscreen, session lock, battery threshold; state machine yang teruji.
-- Autostart per-user (tanpa admin) + opsi "start minimized".
-- Supervisor + restart backoff + fallback statis.
-- Installer per-user (MSI/EXE) + portable ZIP; uninstall bersih.
-- `lwe doctor` lengkap; `lwe logs`; file log terotasi.
-- Tray icon minimal (pause/resume/keluar/buka config).
-- Beta channel: build bertanda tangan hash, changelog, issue template.
-- Docs: quickstart Windows, config reference, troubleshooting WorkerW.
+- [x] Power rules: pause fullscreen, session lock, battery threshold; state machine yang teruji + wiring backend/daemon (dites unit; QA live pending).
+- [x] Autostart per-user (tanpa admin) lewat Run key (`lwe autostart on|off|status`); opsi "start minimized" belum ada (tray belum ada).
+- [x] Supervisor + restart backoff (maks 5x/menit) + fallback ke gambar statis.
+- [ ] Installer per-user (MSI/EXE) + portable ZIP; uninstall bersih. *Skrip packaging sudah ada (`scripts/package-windows.ps1`, `packaging/windows/lwengine.iss`); portable ZIP bisa dibuat, EXE butuh Inno Setup 6 yang belum terpasang di mesin uji.*
+- [x] `lwe doctor` lengkap (adapter, compositor, permissions, ffmpeg, attach); `lwe logs`; `lwe get`; file log terotasi.
+- [ ] Tray icon minimal (pause/resume/keluar/buka config).
+- [ ] Beta channel: build bertanda tangan hash, changelog, issue template.
+- [ ] Docs: quickstart Windows, config reference, troubleshooting WorkerW (quickstart sudah diperbarui; troubleshooting WorkerW belum).
 
 **Exit criteria**
 

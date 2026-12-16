@@ -1,0 +1,17 @@
+[package]
+name = "lwe-gui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.32"
+egui = "0.32"
+tray-icon = "0.24"
+log = "0.4"
+tracing = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lwe-core = { path = "../lwe-core", features = ["ipc"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+
+[lints]
+workspace = true

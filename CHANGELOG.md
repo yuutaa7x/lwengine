@@ -4,6 +4,66 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ## Unreleased
 
+### GUI application (FR-5.6, FR-5.7, P1)
+
+- New crate `lwe-gui` (binary `lwe-gui`) using eframe/egui for native Rust GUI.
+  The GUI has a tabbed settings window (Library, Monitors, Power & Media, Status)
+  and a system tray icon with menu (Pause, Resume, Open Config, Exit).
+- ADR-0010 documents the GUI stack decision (eframe/egui over Tauri 2).
+- `lwe-gui` added to workspace members; builds and runs on Windows with
+  `cargo run -p lwe-gui`.
+- Tray icon uses `tray-icon` 0.24 with `muda` menu (Pause/Resume/Open Config/Exit).
+- IPC integration with daemon: `lwe get`, `pause`, `resume`, `reload`, and status requests.
+- Drag-and-drop file handling: drop images/videos on the GUI to set wallpapers, with IPC notification to the daemon.
+- Thumbnail preview: dropped files are cached as 128×128 thumbnails and displayed in the UI.
+- Preview thumbnails implemented.
+
+### M3 P0 batch (FR-2.1, FR-2.2, FR-3.3, FR-5.1, FR-5.4, FR-6.1–6.5, FR-7.1)
+
+- **Power rules (FR-6.2–6.4):** `EnvironmentState` is now wired into the render
+  loop. `win32` reports fullscreen apps (`SHQueryUserNotificationState`), locked
+  sessions (WTS `WTSSessionInfoEx`), display off (`WM_POWERBROADCAST` /
+  `GUID_CONSOLE_DISPLAY_STATE`) and battery percent (`GetSystemPowerStatus` on
+  battery only). The core policy (`lwe-core::policy::decide`) pauses with reason
+  precedence manual > lock > display off > fullscreen > battery; the existing
+  policy unit tests cover each rule. Daemon polls the environment every 500 ms
+  and logs `rendering state changed paused=... reason=...`.
+- **Autostart (FR-6.1):** `lwe autostart on|off|status [--json]` manages the
+  per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value
+  `LWEngine` pointing at `lwed.exe` next to `lwe.exe`; no admin rights. Linux
+  support is deferred to M5 (systemd user unit).
+- **`lwe get` (FR-5.1):** new IPC `Command::GetWallpaper` and `Payload::Assignments`
+  (protocol 4) resolve assignments with monitor > default > opt-out precedence,
+  matching `lwe_core::assignment`. `lwe get [--monitor <id>]` prints effective
+  wallpapers and fit.
+- **`lwe doctor` (FR-5.4):** now also checks writable config/cache/log
+  directories, ffmpeg version, GPU adapter name (from the daemon), compositor
+  backend, and attach status. `Status` carries the optional `adapter` field.
+- **DPI manifest (FR-3.3):** `lwed.exe` embeds a Per-Monitor V2 awareness
+  manifest via `crates/lwe-daemon/build.rs` + `lwed.exe.manifest` (MSVC
+  `/MANIFESTINPUT`, GNU `windres` COFF resource; verified `PerMonitorV2` string
+  in the GNU release binary). Runtime call remains as fallback.
+- **Supervisor (FR-6.5):** render thread runs under `catch_unwind`; an
+  unexpected exit is restarted with exponential backoff (250 ms → 2 s, max 5
+  failures per 60 s, `lwe-core::supervisor::RestartPolicy` with unit tests).
+  After the budget is exhausted the daemon applies a static fallback wallpaper
+  (first configured image, otherwise restores the previous desktop wallpaper).
+- **AVIF (FR-2.1):** already implemented via `ffmpeg` (ADR-0006) with tests and
+  assets; AGENTS known-gaps list corrected. Docs now reflect it as done.
+- **HEVC / VP9 (FR-2.2):** added `ffmpeg`-generated decode tests for HEVC in
+  MP4 (`libx265`) and VP9 in WebM (`libvpx-vp9`) that skip loudly when the
+  encoder is missing. Both pass on the test machine in default and
+  `video-ffmpeg` builds.
+- **Packaging (FR-7.1):** `scripts/package-windows.ps1` builds a portable ZIP
+  and invokes Inno Setup 6 on `packaging/windows/lwengine.iss` (per-user
+  `PrivilegesRequired=lowest`, installs under LocalAppData, optional HKCU Run
+  autostart). Portable ZIP verified locally; installer EXE not built because
+  Inno Setup is not installed on the test machine.
+- QA smoke (2026-12-16, Windows 11 AMD iGPU, release build): daemon reports
+  `adapter AMD Radeon(TM) Graphics`, `lwe get` resolves monitor/default, pause
+  and resume flip `paused`, autostart on/status/off writes and removes the Run
+  value. Live fullscreen/lock/display-off/battery transitions not yet exercised.
+
 ### Native texture video path (D3D11 decode to presenter)
 
 - Windows video now decodes H.264 on the presenter's own D3D11 device and

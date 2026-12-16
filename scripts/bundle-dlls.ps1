@@ -33,6 +33,9 @@ try {
 
 $out = Join-Path $root $Dist
 New-Item -ItemType Directory -Force -Path $out | Out-Null
+# dist is generated output: drop old DLLs so imports from a previous feature
+# set do not leak into the package.
+Get-ChildItem $out -File | Remove-Item -Force
 
 # Import table of one PE file: every DLL it loads by name.
 function Get-Imports([string]$File) {
@@ -42,7 +45,7 @@ function Get-Imports([string]$File) {
     }
 }
 
-$exes = @("lwed", "lwe") | ForEach-Object { Join-Path $root "target\release\$_.exe" }
+$exes = @("lwed", "lwe", "lwe-gui") | ForEach-Object { Join-Path $root "target\release\$_.exe" }
 foreach ($exe in $exes) {
     if (-not (Test-Path $exe)) { throw "missing $exe; build it first" }
     Copy-Item $exe $out -Force

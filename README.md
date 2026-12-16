@@ -11,17 +11,19 @@ Urutan platform: **Windows 10/11 → Linux X11 → Linux Wayland**.
 ![language](https://img.shields.io/badge/language-Rust-dea584?logo=rust&logoColor=white)
 ![license](https://img.shields.io/badge/license-TBD-lightgrey)
 
-> ## 🚧 Status: M1 selesai (Windows) — wallpaper menempel di desktop
+> ## 🚧 Status: M2 selesai (2026-12-16) — M3 Windows Beta berjalan
 >
 > Di Windows, `lwed` menempelkan window ke `WorkerW` di belakang ikon desktop,
-> merender gambar atau shader WGSL, dan pulih sendiri setelah `explorer.exe`
-> restart. Backend Linux (M5–M6) belum ada; di sana daemon masih `headless`. M4 sekarang Hardening & v1.0 (tidak butuh Linux).
+> merender gambar (PNG/JPEG/WebP/AVIF), video, atau shader WGSL, dan pulih
+> sendiri setelah `explorer.exe` restart. Backend Linux (M5–M6) belum ada; di
+> sana daemon masih `headless`.
 >
 > Yang bisa dicoba sekarang: `lwe set image:<file> --all`,
-> `lwe set shader:plasma`, `lwe pause` / `lwe resume`, `lwe status --json`,
+> `lwe set video:<file> --all`, `lwe set shader:plasma`, `lwe get`,
+> `lwe pause` / `lwe resume`, `lwe autostart on|off|status`, `lwe status --json`,
 > `lwe doctor`, dan `cargo run -p lwe-render --example gradient`.
-> Perintah lain di README ini adalah target antarmuka dan ditandai sesuai
-> statusnya.
+> Power rules (fullscreen, lock, display off, battery), supervisor, dan skrip
+> packaging sudah ada; tray dan GUI belum.
 
 ---
 
@@ -377,8 +379,8 @@ Ringkasan; detail exit criteria per milestone di [`docs/ROADMAP.md`](docs/ROADMA
 | --- | --- | --- |
 | **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | ✅ Selesai |
 | **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | ✅ Selesai (multi-monitor & AVIF belum diuji) |
-| **M2** | Media pipeline: video, HW decode, frame pacing, auto-downscale, library watcher | 🚧 Berjalan (NFR-4 pakai private working set) |
-| **M3** | Windows beta: power rules, autostart, installer, tray | Belum mulai |
+| **M2** | Media pipeline: video, HW decode, frame pacing, auto-downscale, library watcher | ✅ Selesai (2026-12-16; 4K60 pindah ke M4) |
+| **M3** | Windows beta: power rules, autostart, installer, tray | 🚧 Berjalan (P0 inti selesai; tray/beta channel belum) |
 | **M4** | Hardening, benchmark, dokumentasi, rilis **v1.0** | Belum mulai |
 | **M5** | Linux X11: desktop window, EWMH, `.deb` + AppImage | Belum mulai (butuh Linux) |
 | **M6** | Linux Wayland: layer-shell, prototipe GNOME/KDE | Belum mulai (butuh Linux) |

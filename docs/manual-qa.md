@@ -111,6 +111,61 @@
   FFmpeg DLLs into both `lwe-gui.exe` and its auto-started `lwed.exe` while the
   library grid decoded video thumbnails.
 
+## M4 hardening (2026-12-17)
+
+- **Content package `.lwe` (FR-2.5):** built `demo-shader.lwe` (shader + extra
+  asset) and `demo-image.lwe` (still image) zips; `lwe set package:<file> --all`
+  loaded both in a live daemon (shader rendered, image handed to the OS).
+- **Image crossfade (FR-1.6):** live daemon log with `crossfade_ms = 1000`
+  showed GPU device creation, `crossfade queued for the next content`, and
+  GPU release after the fade for image→shader, shader→image, and image→image
+  transitions. Visual smoothness still needs a human eye at the desktop;
+  image↔native video remains a hard cut.
+- **Dependency audit:** `cargo deny check` passes (`advisories`, `bans`,
+  `licenses`, `sources`); `zip` was moved from 2.6.1 to 9.x because of the
+  advisories in 2.x.
+
+## M3 beta packaging and docs (2026-12-17)
+
+- **Installer + portable ZIP (FR-7.1):** `scripts/package-windows.ps1` built
+  `target\package\LWEngine-0.1.0-windows-x64-portable.zip` (75.6 MB) and
+  `LWEngine-0.1.0-windows-x64-setup.exe` (54.1 MB) with Inno Setup 6, plus
+  `SHA256SUMS.txt`. Silent install to a temp dir (`/VERYSILENT /TASKS=autostart`)
+  installed 119 entries (including `lwe-gui.exe` and `CHANGELOG.md`) and wrote
+  the Run value `"...\lwe-gui.exe" --minimized`. Silent uninstall removed the
+  install dir, the Run value, and the uninstall registry key; the user config
+  at `%APPDATA%\LWEngine\config.toml` stayed. No admin/UAC was needed.
+- **Autostart (FR-6.1):** `lwe autostart on` now prefers
+  `"...\lwe-gui.exe" --minimized` when the GUI sits next to `lwe.exe`, and
+  falls back to `lwed.exe`. Verified with `dist\lwe.exe autostart on|status|off`
+  (Run value written and removed).
+- **Beta channel:** `.github/ISSUE_TEMPLATE/` has bug report and feature request
+  forms; package artifacts include `CHANGELOG.md` and `SHA256SUMS.txt`.
+- **Docs:** `docs/config-reference.md` added; WorkerW troubleshooting updated in
+  `docs/quickstart-win.md`.
+- **Still manual (needs a human at the desktop):** tray left/right click and
+  menu actions, native folder picker, OS drag-and-drop of files/folders, and
+  live power rules (fullscreen pause, session lock, display off, battery
+  threshold). Record results here when checked.
+
+## GUI Fluent + tray (2026-12-17)
+
+- **Tray saat window tersembunyi (FR-5.5):** Windows 11, satu monitor, config
+  sementara (`%TEMP%\opencode\lwe-fluent-smoke\config.toml`), build debug
+  `lwed` + `lwe-gui`. `WM_CLOSE` menyembunyikan window (`IsWindowVisible=false`,
+  proses tetap hidup). Perintah menu tray disimulasikan lewat pesan Win32 ke
+  window tray milik proses: Show window (1000) menampilkan window lagi, Pause
+  wallpaper (1002) membuat `lwe status --json` melaporkan `paused: true` tanpa
+  menampilkan window, Resume wallpaper (1003) mengembalikan `paused: false`
+  tanpa menampilkan window, Open config (1004) membuka `config.toml` di
+  Notepad, Open config folder (1005) membuka folder config di Explorer, dan
+  Exit (1006) mengakhiri `lwe-gui` serta menghapus window tray-nya. Klik kiri
+  dan klik ganda tray (callback message tray) menampilkan window yang
+  tersembunyi, termasuk saat start dengan `lwe-gui --minimized`.
+- **Masih manual (perlu manusia):** klik kanan menu tray dengan mouse asli,
+  kehalusan animasi sidebar/page secara visual, cek tema terang/gelap/accent
+  di Windows 11 bersih, native folder picker, dan OS drag-and-drop.
+
 ## Library watcher (2026-12-15)
 
 - Setup: config tes dengan satu folder library berisi 3 file media (a.png, b.mp4, real.mp4).

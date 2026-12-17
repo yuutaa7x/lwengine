@@ -6,25 +6,32 @@
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use lwe_core::config::Fit;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_WRITE, D3D11_MAP_WRITE_DISCARD,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VIEWPORT,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+    ID3D11VertexShader, ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL,
@@ -34,7 +41,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
     DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGISwapChain1,
 };
-use windows::core::Interface;
+use windows::core::{Interface, s};
 
 use crate::{PlatformError, VideoNv12Frame, VideoTextureFrame};
 
@@ -46,9 +53,61 @@ struct D3D11Context {
     factory: IDXGIFactory2,
 }
 
+/// HLSL for the crossfade composite (FR-1.6): one fullscreen triangle that
+/// mixes the outgoing frame with the incoming one.
+const FADE_SHADER: &str = r#"
+cbuffer FadeParams : register(b0) {
+    float factor;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+Texture2D old_tex : register(t0);
+Texture2D new_tex : register(t1);
+SamplerState samp : register(s0);
+
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+VsOut vs_main(uint id : SV_VertexID) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    VsOut o;
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+
+float4 ps_main(VsOut i) : SV_Target {
+    float4 a = old_tex.Sample(samp, i.uv);
+    float4 b = new_tex.Sample(samp, i.uv);
+    return lerp(a, b, factor);
+}
+"#;
+
+/// One crossfade in progress on a surface.
+#[derive(Clone, Copy)]
+struct FadeState {
+    started: Instant,
+    duration: Duration,
+}
+
+/// Graphics-pipeline resources that blend `last_frame` and `new_frame`.
+struct BlendResources {
+    vertex_shader: ID3D11VertexShader,
+    pixel_shader: ID3D11PixelShader,
+    rasterizer: ID3D11RasterizerState,
+    sampler: ID3D11SamplerState,
+    constant: ID3D11Buffer,
+    last_srv: ID3D11ShaderResourceView,
+    new_srv: ID3D11ShaderResourceView,
+}
+
 struct SurfacePresenter {
     swapchain: IDXGISwapChain1,
     output_size: (u32, u32),
+    /// VideoProcessor output view into `last_frame`.
     output_view: Option<ID3D11VideoProcessorOutputView>,
     input_size: (u32, u32),
     staging_tex: Option<ID3D11Texture2D>,
@@ -61,6 +120,15 @@ struct SurfacePresenter {
     /// Texture frames install a decoder view instead, so the CPU path must
     /// not reuse that view when sizes happen to match.
     cpu_input_ready: bool,
+    /// Last presented frame at output size (BGRA); the outgoing side of a
+    /// crossfade.
+    last_frame: Option<ID3D11Texture2D>,
+    /// Incoming frame during a crossfade.
+    new_frame: Option<ID3D11Texture2D>,
+    /// VideoProcessor output view into `new_frame`.
+    new_output_view: Option<ID3D11VideoProcessorOutputView>,
+    blend: Option<BlendResources>,
+    fade: Option<FadeState>,
 }
 
 /// Lazily initialized D3D11 video presenter shared across Win32 surfaces.
@@ -116,11 +184,16 @@ impl Win32VideoPresenter {
         }
         // Drop the output and input views before resizing swapchain buffers.
         surface.output_view = None;
+        surface.new_output_view = None;
         surface.input_view = None;
         surface.enumerator = None;
         surface.processor = None;
         surface.view_texture = None;
         surface.cpu_input_ready = false;
+        surface.last_frame = None;
+        surface.new_frame = None;
+        surface.blend = None;
+        surface.fade = None;
         // SAFETY: `output_view` was just dropped so no outstanding references to
         // back buffers remain; `size` is non-zero.
         let res = unsafe {
@@ -136,6 +209,27 @@ impl Win32VideoPresenter {
             surface.output_size = size;
         } else {
             self.surfaces.remove(&surface_id);
+        }
+    }
+
+    /// Start a crossfade from the frame on `surface_id` to the next frames
+    /// presented there (FR-1.6). `duration_ms == 0` disables it.
+    pub(super) fn begin_fade(&mut self, surface_id: u64, duration_ms: u32) {
+        if duration_ms == 0 {
+            return;
+        }
+        if let Some(surface) = self.surfaces.get_mut(&surface_id) {
+            if surface.last_frame.is_some() {
+                surface.fade = Some(FadeState {
+                    started: Instant::now(),
+                    duration: Duration::from_millis(u64::from(duration_ms)),
+                });
+                tracing::debug!(
+                    surface = surface_id,
+                    duration_ms,
+                    "native video crossfade started"
+                );
+            }
         }
     }
 
@@ -173,13 +267,13 @@ impl Win32VideoPresenter {
         })?;
         surface.input_size = (w, h);
         ensure_input_resources(d3d, surface, (w, h))?;
-        ensure_processor_and_output(d3d, surface)?;
+        ensure_processor_and_input(d3d, surface)?;
         let input_view = surface
             .input_view
             .clone()
             .ok_or_else(|| PlatformError::Other("D3D11 video input view missing".to_owned()))?;
         upload_nv12(d3d, surface, &frame)?;
-        blt_and_present(d3d, surface, &input_view, (w, h), fit)
+        present_frame(d3d, surface, &input_view, (w, h), fit)
     }
 
     pub(super) fn present_texture(
@@ -239,7 +333,7 @@ impl Win32VideoPresenter {
         // holding them kept a view on a pool texture the decode worker may
         // already have returned to FFmpeg (see HELD_TEXTURE_FRAMES in
         // lwe-media). The swapchain already copied the result at Present.
-        let result = blt_and_present(d3d, surface, &input_view, (w, h), fit);
+        let result = present_frame(d3d, surface, &input_view, (w, h), fit);
         surface.input_view = None;
         surface.view_texture = None;
         result
@@ -271,6 +365,11 @@ impl Win32VideoPresenter {
                 processor: None,
                 view_texture: None,
                 cpu_input_ready: false,
+                last_frame: None,
+                new_frame: None,
+                new_output_view: None,
+                blend: None,
+                fade: None,
             });
         } else {
             self.resize(surface_id, output_size);
@@ -449,7 +548,10 @@ fn ensure_input_resources(
     Ok(())
 }
 
-fn ensure_processor_and_output(
+/// Create the video processor and the CPU-path input view when absent.
+///
+/// Output views are created per target texture by [`ensure_output_views`].
+fn ensure_processor_and_input(
     d3d: &D3D11Context,
     surface: &mut SurfacePresenter,
 ) -> Result<(), PlatformError> {
@@ -509,67 +611,92 @@ fn ensure_processor_and_output(
         surface.processor = Some(processor);
         surface.input_view = input_view;
     }
-
-    if surface.output_view.is_none() {
-        let enumerator = surface
-            .enumerator
-            .as_ref()
-            .ok_or_else(|| PlatformError::Other("D3D11 video enumerator missing".to_owned()))?;
-        // SAFETY: swapchain buffer 0 is a valid `ID3D11Texture2D`.
-        let back_buffer: ID3D11Texture2D = unsafe { surface.swapchain.GetBuffer(0) }
-            .map_err(|e| PlatformError::Other(format!("getting DXGI back buffer: {e}")))?;
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        let mut output_view = None;
-        // SAFETY: `back_buffer`, `enumerator`, and `out_desc` are valid live objects.
-        unsafe {
-            d3d.video_device.CreateVideoProcessorOutputView(
-                &back_buffer,
-                enumerator,
-                &out_desc,
-                Some(&mut output_view),
-            )
-        }
-        .map_err(|e| PlatformError::Other(format!("creating D3D11 video output view: {e}")))?;
-        surface.output_view = output_view;
-    }
-
     let _ = D3D11_BIND_RENDER_TARGET;
     Ok(())
 }
 
-fn ensure_output_view(
+fn create_output_view(
+    d3d: &D3D11Context,
+    enumerator: &ID3D11VideoProcessorEnumerator,
+    texture: &ID3D11Texture2D,
+) -> Result<ID3D11VideoProcessorOutputView, PlatformError> {
+    let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let mut output_view = None;
+    // SAFETY: `texture`, `enumerator`, and `out_desc` are valid live objects.
+    unsafe {
+        d3d.video_device.CreateVideoProcessorOutputView(
+            texture,
+            enumerator,
+            &out_desc,
+            Some(&mut output_view),
+        )
+    }
+    .map_err(|e| PlatformError::Other(format!("creating D3D11 video output view: {e}")))?;
+    output_view.ok_or_else(|| PlatformError::Other("no D3D11 video output view".to_owned()))
+}
+
+/// Create the BGRA frame textures and their VideoProcessor output views when
+/// missing. `last_frame` always exists; `new_frame` only during a crossfade.
+fn ensure_output_views(
     d3d: &D3D11Context,
     surface: &mut SurfacePresenter,
+    need_new: bool,
 ) -> Result<(), PlatformError> {
-    if surface.output_view.is_none() {
-        let enumerator = surface
-            .enumerator
-            .as_ref()
-            .ok_or_else(|| PlatformError::Other("D3D11 video enumerator missing".to_owned()))?;
-        // SAFETY: swapchain buffer 0 is a valid `ID3D11Texture2D`.
-        let back_buffer: ID3D11Texture2D = unsafe { surface.swapchain.GetBuffer(0) }
-            .map_err(|e| PlatformError::Other(format!("getting DXGI back buffer: {e}")))?;
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            ..Default::default()
+    if surface.last_frame.is_none() {
+        let texture = create_bgra_texture(&d3d.device, surface.output_size)?;
+        let view = {
+            let enumerator = surface
+                .enumerator
+                .as_ref()
+                .ok_or_else(|| PlatformError::Other("D3D11 video enumerator missing".to_owned()))?;
+            create_output_view(d3d, enumerator, &texture)?
         };
-        let mut output_view = None;
-        // SAFETY: `back_buffer`, `enumerator`, and `out_desc` are valid live objects.
-        unsafe {
-            d3d.video_device.CreateVideoProcessorOutputView(
-                &back_buffer,
-                enumerator,
-                &out_desc,
-                Some(&mut output_view),
-            )
-        }
-        .map_err(|e| PlatformError::Other(format!("creating D3D11 video output view: {e}")))?;
-        surface.output_view = output_view;
+        surface.last_frame = Some(texture);
+        surface.output_view = Some(view);
+    }
+    if need_new && surface.new_frame.is_none() {
+        let texture = create_bgra_texture(&d3d.device, surface.output_size)?;
+        let view = {
+            let enumerator = surface
+                .enumerator
+                .as_ref()
+                .ok_or_else(|| PlatformError::Other("D3D11 video enumerator missing".to_owned()))?;
+            create_output_view(d3d, enumerator, &texture)?
+        };
+        surface.new_frame = Some(texture);
+        surface.new_output_view = Some(view);
     }
     Ok(())
+}
+
+fn create_bgra_texture(
+    device: &ID3D11Device,
+    size: (u32, u32),
+) -> Result<ID3D11Texture2D, PlatformError> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.0,
+        Height: size.1,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: `desc` and the out-pointer are valid locals.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+        .map_err(|e| PlatformError::Other(format!("creating BGRA frame texture: {e}")))?;
+    texture
+        .ok_or_else(|| PlatformError::Other("CreateTexture2D returned no BGRA texture".to_owned()))
 }
 
 fn ensure_processor_for_texture(
@@ -608,7 +735,6 @@ fn ensure_processor_for_texture(
         surface.enumerator = Some(enumerator);
         surface.processor = Some(processor);
     }
-    ensure_output_view(d3d, surface)?;
     // The input view is recreated per frame: the decoder texture and its
     // array slice change every frame.
     let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -705,9 +831,10 @@ fn upload_nv12(
     Ok(())
 }
 
-fn blt_and_present(
+fn blit(
     d3d: &D3D11Context,
     surface: &SurfacePresenter,
+    output_view: &ID3D11VideoProcessorOutputView,
     input_view: &ID3D11VideoProcessorInputView,
     frame_size: (u32, u32),
     fit: Fit,
@@ -716,10 +843,6 @@ fn blt_and_present(
         .processor
         .as_ref()
         .ok_or_else(|| PlatformError::Other("D3D11 video processor missing".to_owned()))?;
-    let output_view = surface
-        .output_view
-        .as_ref()
-        .ok_or_else(|| PlatformError::Other("D3D11 video output view missing".to_owned()))?;
 
     let (src_rect, dst_rect) = fit_rects(frame_size, surface.output_size, fit);
     let target_rect = RECT {
@@ -770,6 +893,79 @@ fn blt_and_present(
             std::mem::ManuallyDrop::new(streams[0].pInputSurface.take().unwrap()),
         ));
     }
+    Ok(())
+}
+
+/// Show one decoded frame: blit it into the frame texture, composite it over
+/// the outgoing frame while a crossfade is active (FR-1.6), then present.
+fn present_frame(
+    d3d: &D3D11Context,
+    surface: &mut SurfacePresenter,
+    input_view: &ID3D11VideoProcessorInputView,
+    frame_size: (u32, u32),
+    fit: Fit,
+) -> Result<(), PlatformError> {
+    let need_new = surface.fade.is_some();
+    ensure_output_views(d3d, surface, need_new)?;
+
+    if let Some(fade) = surface.fade {
+        if fade.started.elapsed() >= fade.duration {
+            // Fade finished: keep the newest frame as the new reference.
+            if let Some(new_tex) = surface.new_frame.take() {
+                surface.last_frame = Some(new_tex);
+            }
+            if let Some(new_view) = surface.new_output_view.take() {
+                surface.output_view = Some(new_view);
+            }
+            surface.blend = None;
+            surface.fade = None;
+            tracing::debug!("native video crossfade finished");
+        }
+    }
+
+    if let Some(fade) = surface.fade {
+        let elapsed = fade.started.elapsed().as_secs_f32();
+        let factor = (elapsed / fade.duration.as_secs_f32()).clamp(0.0, 1.0);
+        let blended = (|| -> Result<(), PlatformError> {
+            ensure_blend(d3d, surface)?;
+            let new_output_view = surface.new_output_view.clone().ok_or_else(|| {
+                PlatformError::Other("D3D11 video output view missing".to_owned())
+            })?;
+            blit(d3d, surface, &new_output_view, input_view, frame_size, fit)?;
+            blend_to_backbuffer(d3d, surface, factor)
+        })();
+        match blended {
+            Ok(()) => return present_swapchain(surface),
+            Err(error) => {
+                // A crossfade is cosmetic: fall back to a hard cut, never fail
+                // the video frame because of it.
+                tracing::warn!(%error, "crossfade composite failed; using a hard cut");
+                surface.fade = None;
+                surface.blend = None;
+            }
+        }
+    }
+
+    let output_view = surface
+        .output_view
+        .clone()
+        .ok_or_else(|| PlatformError::Other("D3D11 video output view missing".to_owned()))?;
+    blit(d3d, surface, &output_view, input_view, frame_size, fit)?;
+    // SAFETY: swapchain buffer 0 is the current back buffer.
+    let back_buffer: ID3D11Texture2D = unsafe { surface.swapchain.GetBuffer(0) }
+        .map_err(|e| PlatformError::Other(format!("getting DXGI back buffer: {e}")))?;
+    let last_frame = surface
+        .last_frame
+        .as_ref()
+        .ok_or_else(|| PlatformError::Other("BGRA frame texture missing".to_owned()))?;
+    // SAFETY: `back_buffer` and `last_frame` have the same size and BGRA8
+    // format; CopyResource copies the whole surface and neither texture has an
+    // outstanding reference at this point.
+    unsafe { d3d.context.CopyResource(&back_buffer, last_frame) };
+    present_swapchain(surface)
+}
+
+fn present_swapchain(surface: &SurfacePresenter) -> Result<(), PlatformError> {
     // Presentation interval 1 waits for vsync; a wallpaper does not need the
     // extra latency of interval 0 tearing rules, and vsync keeps the blit
     // offscreen cost honest. A device-lost error here must fail the frame so
@@ -784,6 +980,258 @@ fn blt_and_present(
     present_hr
         .ok()
         .map_err(|e| PlatformError::Other(format!("DXGI Present failed: {e}")))?;
+    Ok(())
+}
+
+/// Create the blend pipeline objects for the current `last_frame` and
+/// `new_frame` textures.
+fn ensure_blend(d3d: &D3D11Context, surface: &mut SurfacePresenter) -> Result<(), PlatformError> {
+    if surface.blend.is_some() {
+        return Ok(());
+    }
+    let last = surface
+        .last_frame
+        .as_ref()
+        .ok_or_else(|| PlatformError::Other("BGRA last frame missing".to_owned()))?;
+    let new = surface
+        .new_frame
+        .as_ref()
+        .ok_or_else(|| PlatformError::Other("BGRA new frame missing".to_owned()))?;
+
+    let vs_blob = compile_shader(FADE_SHADER, s!("vs_main"), s!("vs_5_0"))?;
+    let ps_blob = compile_shader(FADE_SHADER, s!("ps_main"), s!("ps_5_0"))?;
+    // SAFETY: both blobs are live and their buffers stay valid until dropped.
+    let vs_bytes = unsafe {
+        std::slice::from_raw_parts(
+            vs_blob.GetBufferPointer().cast::<u8>(),
+            vs_blob.GetBufferSize(),
+        )
+    };
+    // SAFETY: same as above for the pixel shader blob.
+    let ps_bytes = unsafe {
+        std::slice::from_raw_parts(
+            ps_blob.GetBufferPointer().cast::<u8>(),
+            ps_blob.GetBufferSize(),
+        )
+    };
+    let mut vertex_shader = None;
+    // SAFETY: the bytecode slice is live for the call.
+    unsafe {
+        d3d.device
+            .CreateVertexShader(vs_bytes, None, Some(&mut vertex_shader))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating crossfade vertex shader: {e}")))?;
+    let vertex_shader = vertex_shader
+        .ok_or_else(|| PlatformError::Other("no crossfade vertex shader".to_owned()))?;
+    let mut pixel_shader = None;
+    // SAFETY: the bytecode slice is live for the call.
+    unsafe {
+        d3d.device
+            .CreatePixelShader(ps_bytes, None, Some(&mut pixel_shader))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating crossfade pixel shader: {e}")))?;
+    let pixel_shader =
+        pixel_shader.ok_or_else(|| PlatformError::Other("no crossfade pixel shader".to_owned()))?;
+
+    let buffer_desc = D3D11_BUFFER_DESC {
+        ByteWidth: 16,
+        Usage: D3D11_USAGE_DYNAMIC,
+        BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+        CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+        MiscFlags: 0,
+        StructureByteStride: 0,
+    };
+    let mut constant = None;
+    // SAFETY: `buffer_desc` and the out-pointer are valid locals.
+    unsafe {
+        d3d.device
+            .CreateBuffer(&buffer_desc, None, Some(&mut constant))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating crossfade constant buffer: {e}")))?;
+    let constant =
+        constant.ok_or_else(|| PlatformError::Other("no crossfade constant buffer".to_owned()))?;
+
+    let sampler_desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    let mut sampler = None;
+    // SAFETY: `sampler_desc` and the out-pointer are valid locals.
+    unsafe {
+        d3d.device
+            .CreateSamplerState(&sampler_desc, Some(&mut sampler))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating crossfade sampler: {e}")))?;
+    let sampler = sampler.ok_or_else(|| PlatformError::Other("no crossfade sampler".to_owned()))?;
+
+    let rasterizer_desc = D3D11_RASTERIZER_DESC {
+        FillMode: D3D11_FILL_SOLID,
+        CullMode: D3D11_CULL_NONE,
+        ..Default::default()
+    };
+    let mut rasterizer = None;
+    // SAFETY: `rasterizer_desc` and the out-pointer are valid locals.
+    unsafe {
+        d3d.device
+            .CreateRasterizerState(&rasterizer_desc, Some(&mut rasterizer))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating crossfade rasterizer state: {e}")))?;
+    let rasterizer = rasterizer
+        .ok_or_else(|| PlatformError::Other("no crossfade rasterizer state".to_owned()))?;
+
+    let mut last_srv = None;
+    // SAFETY: `last` is a live texture created with BIND_SHADER_RESOURCE.
+    unsafe {
+        d3d.device
+            .CreateShaderResourceView(last, None, Some(&mut last_srv))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating old frame view: {e}")))?;
+    let last_srv = last_srv.ok_or_else(|| PlatformError::Other("no old frame view".to_owned()))?;
+    let mut new_srv = None;
+    // SAFETY: `new` is a live texture created with BIND_SHADER_RESOURCE.
+    unsafe {
+        d3d.device
+            .CreateShaderResourceView(new, None, Some(&mut new_srv))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating new frame view: {e}")))?;
+    let new_srv = new_srv.ok_or_else(|| PlatformError::Other("no new frame view".to_owned()))?;
+
+    surface.blend = Some(BlendResources {
+        vertex_shader,
+        pixel_shader,
+        rasterizer,
+        sampler,
+        constant,
+        last_srv,
+        new_srv,
+    });
+    Ok(())
+}
+
+fn compile_shader(
+    source: &str,
+    entry: windows::core::PCSTR,
+    target: windows::core::PCSTR,
+) -> Result<windows::Win32::Graphics::Direct3D::ID3DBlob, PlatformError> {
+    let mut blob = None;
+    let mut errors = None;
+    // SAFETY: `source` is a live slice; `entry` and `target` are NUL-terminated
+    // statics from `s!`; both out-pointers are valid locals.
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            None,
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut blob,
+            Some(&mut errors),
+        )
+    };
+    if let Err(error) = result {
+        let detail = errors
+            .as_ref()
+            .map(|blob| {
+                // SAFETY: the blob is live and its buffer holds compiler text.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        blob.GetBufferPointer().cast::<u8>(),
+                        blob.GetBufferSize(),
+                    )
+                };
+                String::from_utf8_lossy(bytes).trim().to_owned()
+            })
+            .unwrap_or_default();
+        return Err(PlatformError::Other(format!(
+            "compiling crossfade shader: {error} {detail}"
+        )));
+    }
+    blob.ok_or_else(|| PlatformError::Other("D3DCompile returned no shader".to_owned()))
+}
+
+/// Mix `last_frame` and `new_frame` into the current back buffer.
+fn blend_to_backbuffer(
+    d3d: &D3D11Context,
+    surface: &SurfacePresenter,
+    factor: f32,
+) -> Result<(), PlatformError> {
+    let blend = surface
+        .blend
+        .as_ref()
+        .ok_or_else(|| PlatformError::Other("crossfade resources missing".to_owned()))?;
+    // SAFETY: swapchain buffer 0 is the current back buffer.
+    let back_buffer: ID3D11Texture2D = unsafe { surface.swapchain.GetBuffer(0) }
+        .map_err(|e| PlatformError::Other(format!("getting DXGI back buffer: {e}")))?;
+    let mut view = None;
+    // SAFETY: `back_buffer` is alive for the call and the RTV uses the default view.
+    unsafe {
+        d3d.device
+            .CreateRenderTargetView(&back_buffer, None, Some(&mut view))
+    }
+    .map_err(|e| PlatformError::Other(format!("creating back buffer view: {e}")))?;
+    let view = view.ok_or_else(|| PlatformError::Other("no back buffer view".to_owned()))?;
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    // SAFETY: `constant` is DYNAMIC with CPU write access; `mapped` is valid
+    // until the matching Unmap below.
+    unsafe {
+        d3d.context.Map(
+            &blend.constant,
+            0,
+            D3D11_MAP_WRITE_DISCARD,
+            0,
+            Some(&mut mapped),
+        )
+    }
+    .map_err(|e| PlatformError::Other(format!("mapping crossfade constants: {e}")))?;
+    // SAFETY: `mapped.pData` points to the 16-byte constant buffer, which is
+    // written once before Unmap.
+    unsafe {
+        let values: [f32; 4] = [factor.clamp(0.0, 1.0), 0.0, 0.0, 0.0];
+        std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), mapped.pData.cast::<u8>(), 16);
+        d3d.context.Unmap(&blend.constant, 0);
+    }
+
+    let viewport = D3D11_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: surface.output_size.0 as f32,
+        Height: surface.output_size.1 as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    };
+    // SAFETY: all bound objects are live COM interfaces owned by `blend`,
+    // `surface`, or `view`; Draw writes only to the bound back buffer.
+    unsafe {
+        d3d.context.RSSetViewports(Some(&[viewport]));
+        d3d.context.RSSetState(&blend.rasterizer);
+        d3d.context.OMSetRenderTargets(Some(&[Some(view)]), None);
+        d3d.context
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        d3d.context.VSSetShader(&blend.vertex_shader, None);
+        d3d.context.PSSetShader(&blend.pixel_shader, None);
+        d3d.context
+            .PSSetSamplers(0, Some(&[Some(blend.sampler.clone())]));
+        d3d.context
+            .PSSetConstantBuffers(0, Some(&[Some(blend.constant.clone())]));
+        d3d.context.PSSetShaderResources(
+            0,
+            Some(&[Some(blend.last_srv.clone()), Some(blend.new_srv.clone())]),
+        );
+        d3d.context.Draw(3, 0);
+        // Unbind the views so the next video-processor blit can write them.
+        d3d.context.PSSetShaderResources(0, Some(&[None, None]));
+        d3d.context.OMSetRenderTargets(None, None);
+    }
     Ok(())
 }
 

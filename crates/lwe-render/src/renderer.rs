@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lwe_core::config::Fit;
 use lwe_core::native::NativeWindow;
@@ -35,12 +35,260 @@ impl Content {
     }
 }
 
+/// One crossfade in progress (FR-1.6).
+#[derive(Debug)]
+struct Fade {
+    started: Instant,
+    duration: Duration,
+    /// Offscreen layers, created on the first blended frame.
+    layers: Option<FadeLayers>,
+}
+
+/// Offscreen render targets and the blend pipeline for one crossfade.
+#[derive(Debug)]
+struct FadeLayers {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    old_view: wgpu::TextureView,
+    new_view: wgpu::TextureView,
+    _old_tex: wgpu::Texture,
+    _new_tex: wgpu::Texture,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+}
+
+impl FadeLayers {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, u32)) -> Self {
+        let make = |label: &str| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: size.0.max(1),
+                    height: size.1.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, view)
+        };
+        let (old_tex, old_view) = make("crossfade.old");
+        let (new_tex, new_view) = make("crossfade.new");
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("crossfade.sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("crossfade.params"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("crossfade.layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("crossfade.bind_group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&old_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&new_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("crossfade.wgsl"));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("crossfade.pipeline.layout"),
+            bind_group_layouts: &[&layout],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("crossfade.pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group,
+            uniform,
+            old_view,
+            new_view,
+            _old_tex: old_tex,
+            _new_tex: new_tex,
+            size,
+            format,
+        }
+    }
+
+    fn composite(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        factor: f32,
+        view: &wgpu::TextureView,
+    ) {
+        let values: [f32; 4] = [factor.clamp(0.0, 1.0), 0.0, 0.0, 0.0];
+        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&values));
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("crossfade.encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("crossfade.pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(Some(encoder.finish()));
+    }
+}
+
+/// Draw one content layer into `view`.
+fn draw_content(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    content: &Content,
+    view: &wgpu::TextureView,
+    time: f32,
+    size: (u32, u32),
+    timer: Option<&mut FrameTimer>,
+) {
+    match content {
+        Content::Image(image) => image.draw(device, queue, view),
+        Content::Video(video) => video.draw(device, queue, view, timer),
+        Content::Shader(shader) => shader.draw(device, queue, view, time, size, timer),
+    }
+}
+
+/// Replace a target's content, starting a crossfade when one was requested.
+fn install_content(target: &mut Target, content: Content, crossfade: Duration) {
+    let replaced = target.content.replace(content);
+    if target.pending_fade && !crossfade.is_zero() {
+        if let Some(previous) = replaced {
+            target.previous = Some(previous);
+            target.fade = Some(Fade {
+                started: Instant::now(),
+                duration: crossfade,
+                layers: None,
+            });
+        }
+    } else {
+        target.previous = None;
+        target.fade = None;
+    }
+    target.pending_fade = false;
+    target.dirty = true;
+}
+
 /// A monitor surface plus its current content.
 #[derive(Debug)]
 struct Target {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     content: Option<Content>,
+    /// Content being faded out (FR-1.6).
+    previous: Option<Content>,
+    /// Active crossfade, if any.
+    fade: Option<Fade>,
+    /// Set by [`Renderer::begin_transition`]: the next content fades in.
+    pending_fade: bool,
     /// Set when the content changed and the surface must be redrawn.
     dirty: bool,
     /// Kept to check whether the desktop shell destroyed the window.
@@ -57,6 +305,8 @@ pub struct Renderer {
     timer: Option<FrameTimer>,
     /// Frames presented so far, used to timestamp the first one (NFR-5).
     presented: u64,
+    /// Crossfade duration between contents (FR-1.6); zero disables it.
+    crossfade: Duration,
 }
 
 impl Renderer {
@@ -142,6 +392,9 @@ impl Renderer {
                             surface,
                             config,
                             content: None,
+                            previous: None,
+                            fade: None,
+                            pending_fade: false,
                             dirty: true,
                             window,
                         },
@@ -172,6 +425,7 @@ impl Renderer {
             started: Instant::now(),
             timer,
             presented: 0,
+            crossfade: Duration::ZERO,
         })
     }
 
@@ -207,6 +461,9 @@ impl Renderer {
                 surface,
                 config,
                 content: None,
+                previous: None,
+                fade: None,
+                pending_fade: false,
                 dirty: true,
                 window,
             },
@@ -221,6 +478,30 @@ impl Renderer {
 
     pub fn detach_all(&mut self) {
         self.targets.clear();
+    }
+
+    /// Set the crossfade duration used from now on (FR-1.6).
+    ///
+    /// `Duration::ZERO` disables crossfading (hard cut).
+    pub fn set_crossfade(&mut self, duration: Duration) {
+        self.crossfade = duration;
+    }
+
+    /// Mark the next content installed on `key` as a crossfade from the current
+    /// content (FR-1.6).
+    ///
+    /// Does nothing when crossfade is disabled or the target shows no content
+    /// (nothing to fade out).
+    pub fn begin_transition(&mut self, key: u64) {
+        if self.crossfade.is_zero() {
+            return;
+        }
+        if let Some(target) = self.targets.get_mut(&key) {
+            if target.content.is_some() {
+                target.pending_fade = true;
+                tracing::debug!(key, "crossfade queued for the next content");
+            }
+        }
     }
 
     /// Drop every surface and the GPU device when no monitor needs the GPU.
@@ -257,6 +538,24 @@ impl Renderer {
             .is_some_and(|target| target.content.is_some())
     }
 
+    /// True when the target has content and its next install is queued to fade
+    /// in, or a crossfade is currently running (FR-1.6).
+    pub fn transition_active(&self, key: u64) -> bool {
+        self.targets
+            .get(&key)
+            .is_some_and(|target| target.pending_fade || target.fade.is_some())
+    }
+
+    /// True while a crossfade on `key` has not reached its end time yet.
+    pub fn is_fading(&self, key: u64) -> bool {
+        self.targets.get(&key).is_some_and(|target| {
+            target
+                .fade
+                .as_ref()
+                .is_some_and(|fade| fade.started.elapsed() < fade.duration)
+        })
+    }
+
     pub fn target_size(&self, key: u64) -> Option<(u32, u32)> {
         self.targets
             .get(&key)
@@ -281,9 +580,9 @@ impl Renderer {
 
     /// True when at least one target needs a new frame every tick.
     pub fn has_animation(&self) -> bool {
-        self.targets
-            .values()
-            .any(|target| target.content.as_ref().is_some_and(Content::is_animated))
+        self.targets.values().any(|target| {
+            target.fade.is_some() || target.content.as_ref().is_some_and(Content::is_animated)
+        })
     }
 
     /// Averaged GPU time per presented frame, in milliseconds (NFR-3).
@@ -327,8 +626,7 @@ impl Renderer {
             fit,
             (target.config.width, target.config.height),
         )?;
-        target.content = Some(Content::Image(image));
-        target.dirty = true;
+        install_content(target, Content::Image(image), self.crossfade);
         Ok(())
     }
 
@@ -348,7 +646,10 @@ impl Renderer {
             .get_mut(&key)
             .ok_or(RenderError::UnknownTarget(key))?;
         if let Some(Content::Image(image)) = target.content.as_mut() {
-            if image.fit == fit && image.update(self.gpu.queue(), source_size, rgba) {
+            if !target.pending_fade
+                && image.fit == fit
+                && image.update(self.gpu.queue(), source_size, rgba)
+            {
                 target.dirty = true;
                 return Ok(());
             }
@@ -378,8 +679,7 @@ impl Renderer {
             fit,
             (target.config.width, target.config.height),
         )?;
-        target.content = Some(Content::Video(video));
-        target.dirty = true;
+        install_content(target, Content::Video(video), self.crossfade);
         Ok(())
     }
 
@@ -396,7 +696,7 @@ impl Renderer {
             .get_mut(&key)
             .ok_or(RenderError::UnknownTarget(key))?;
         if let Some(Content::Video(video)) = target.content.as_mut() {
-            if video.fit == fit && video.update(self.gpu.queue(), frame) {
+            if !target.pending_fade && video.fit == fit && video.update(self.gpu.queue(), frame) {
                 target.dirty = true;
                 return Ok(());
             }
@@ -427,7 +727,10 @@ impl Renderer {
         let format = target.config.format;
         let mut texture = Some(texture);
         let reused = if let Some(Content::Video(video)) = target.content.as_mut() {
-            if video.shared.is_some() && video.source_size == (width, height) {
+            if !target.pending_fade
+                && video.shared.is_some()
+                && video.source_size == (width, height)
+            {
                 if let Some(t) = texture.take() {
                     video.update_shared_texture(
                         self.gpu.device(),
@@ -460,8 +763,7 @@ impl Renderer {
             fit,
             target_size,
         )?;
-        target.content = Some(Content::Video(video));
-        target.dirty = true;
+        install_content(target, Content::Video(video), self.crossfade);
         Ok(())
     }
 
@@ -475,8 +777,7 @@ impl Renderer {
             .get_mut(&key)
             .ok_or(RenderError::UnknownTarget(key))?;
         let shader = ShaderWallpaper::new(self.gpu.device(), target.config.format, source)?;
-        target.content = Some(Content::Shader(shader));
-        target.dirty = true;
+        install_content(target, Content::Shader(shader), self.crossfade);
         Ok(())
     }
 
@@ -484,6 +785,9 @@ impl Renderer {
     pub fn clear(&mut self, key: u64) {
         if let Some(target) = self.targets.get_mut(&key) {
             target.content = None;
+            target.previous = None;
+            target.fade = None;
+            target.pending_fade = false;
         }
     }
 
@@ -501,11 +805,19 @@ impl Renderer {
         target.config.height = size.1;
         target.surface.configure(self.gpu.device(), &target.config);
         target.dirty = true;
-        if let Some(Content::Image(image)) = &target.content {
-            image.resize(self.gpu.queue(), size);
+        for content in [target.content.as_ref(), target.previous.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            match content {
+                Content::Image(image) => image.resize(self.gpu.queue(), size),
+                Content::Video(video) => video.resize(self.gpu.queue(), size),
+                Content::Shader(_) => {}
+            }
         }
-        if let Some(Content::Video(video)) = &target.content {
-            video.resize(self.gpu.queue(), size);
+        if let Some(fade) = target.fade.as_mut() {
+            // Offscreen layers are sized to the surface; rebuild them lazily.
+            fade.layers = None;
         }
         Ok(())
     }
@@ -518,14 +830,23 @@ impl Renderer {
         let Some(target) = self.targets.get_mut(&key) else {
             return Err(RenderError::UnknownTarget(key));
         };
-        let Some(content) = target.content.as_ref() else {
+        if target.content.is_none() {
             return Ok(());
-        };
+        }
         if !target.window.is_alive() {
             // Explorer destroyed the window with the old shell; configuring or
             // presenting now would be a wgpu validation error. The daemon sees
             // the shell restart and rebuilds the surface.
             return Ok(());
+        }
+        // A finished crossfade drops the outgoing layer (FR-1.6).
+        if target
+            .fade
+            .as_ref()
+            .is_some_and(|fade| fade.started.elapsed() >= fade.duration)
+        {
+            target.fade = None;
+            target.previous = None;
         }
 
         let output = match target.surface.get_current_texture() {
@@ -547,27 +868,69 @@ impl Renderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let size = (target.config.width, target.config.height);
+        let format = target.config.format;
+        let started = self.started.elapsed().as_secs_f32();
         // Take the timer out so `draw` can borrow it mutably while the target is
         // borrowed; it goes back right after the present.
         let mut timer = self.timer.take();
-        match content {
-            Content::Image(image) => {
-                image.draw(self.gpu.device(), self.gpu.queue(), &view);
-            }
-            Content::Video(video) => {
-                video.draw(self.gpu.device(), self.gpu.queue(), &view, timer.as_mut());
-            }
-            Content::Shader(shader) => {
-                shader.draw(
-                    self.gpu.device(),
-                    self.gpu.queue(),
-                    &view,
-                    self.started.elapsed().as_secs_f32(),
-                    size,
-                    timer.as_mut(),
-                );
-            }
+
+        let fading = target
+            .fade
+            .as_ref()
+            .map(|fade| fade_factor(fade.started.elapsed(), fade.duration));
+        if let (Some(factor), Some(fade), Some(previous), Some(content)) = (
+            fading,
+            target.fade.as_mut(),
+            target.previous.as_ref(),
+            target.content.as_ref(),
+        ) && factor < 1.0
+        {
+            let layers = match fade.layers.as_ref() {
+                Some(layers) if layers.size == size && layers.format == format => layers,
+                _ => fade
+                    .layers
+                    .insert(FadeLayers::new(self.gpu.device(), format, size)),
+            };
+            // The outgoing layer is drawn without GPU timing so the sample
+            // still reports the cost of the incoming content.
+            draw_content(
+                self.gpu.device(),
+                self.gpu.queue(),
+                previous,
+                &layers.old_view,
+                started,
+                size,
+                None,
+            );
+            draw_content(
+                self.gpu.device(),
+                self.gpu.queue(),
+                content,
+                &layers.new_view,
+                started,
+                size,
+                timer.as_mut(),
+            );
+            layers.composite(self.gpu.device(), self.gpu.queue(), factor, &view);
+            output.present();
+            self.presented += 1;
+            self.timer = timer;
+            return Ok(());
         }
+
+        let content = target
+            .content
+            .as_ref()
+            .expect("content checked before presenting");
+        draw_content(
+            self.gpu.device(),
+            self.gpu.queue(),
+            content,
+            &view,
+            started,
+            size,
+            timer.as_mut(),
+        );
         output.present();
         self.presented += 1;
         self.timer = timer;
@@ -580,7 +943,9 @@ impl Renderer {
             .targets
             .iter()
             .filter(|(_, target)| {
-                target.dirty || target.content.as_ref().is_some_and(Content::is_animated)
+                target.dirty
+                    || target.fade.is_some()
+                    || target.content.as_ref().is_some_and(Content::is_animated)
             })
             .map(|(key, _)| *key)
             .collect();
@@ -593,6 +958,14 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Crossfade progress in `[0, 1]` for `elapsed / duration` (FR-1.6).
+fn fade_factor(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return 1.0;
+    }
+    (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
 }
 
 /// Reconfigure every target on the current device and drop its content.
@@ -613,6 +986,9 @@ fn reset_targets(gpu: &Gpu, targets: &mut BTreeMap<u64, Target>) {
             Err(error) => tracing::warn!(%error, "failed to reconfigure a GPU surface"),
         }
         target.content = None;
+        target.previous = None;
+        target.fade = None;
+        target.pending_fade = false;
     }
 }
 
@@ -666,4 +1042,41 @@ fn configure_surface(
         // present from blocking on a slow frame. See `docs/benchmarks.md`.
         desired_maximum_frame_latency: 2,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fade_factor_clamps_to_unit_range() {
+        assert_eq!(
+            fade_factor(Duration::from_millis(0), Duration::from_millis(400)),
+            0.0
+        );
+        let half = fade_factor(Duration::from_millis(100), Duration::from_millis(400));
+        assert!((half - 0.25).abs() < 1e-4, "quarter fade was {half}");
+        assert_eq!(
+            fade_factor(Duration::from_millis(400), Duration::from_millis(400)),
+            1.0
+        );
+        assert_eq!(
+            fade_factor(Duration::from_millis(900), Duration::from_millis(400)),
+            1.0
+        );
+        assert_eq!(fade_factor(Duration::from_millis(10), Duration::ZERO), 1.0);
+    }
+
+    #[test]
+    fn crossfade_shader_is_valid_wgsl() {
+        // `new` is a reserved WGSL keyword; catch that without a GPU.
+        let module = naga::front::wgsl::parse_str(include_str!("crossfade.wgsl"))
+            .expect("crossfade.wgsl must parse");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("crossfade.wgsl must validate");
+    }
 }

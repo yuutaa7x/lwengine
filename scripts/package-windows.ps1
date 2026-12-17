@@ -80,6 +80,7 @@ No installer and no admin rights are needed. To start automatically at login:
   lwe autostart on
 "@
 Set-Content -Path (Join-Path $staging "README.txt") -Value $readme -Encoding ASCII
+Copy-Item (Join-Path $root "CHANGELOG.md") (Join-Path $staging "CHANGELOG.md") -Force
 if (Test-Path $portablePath) { Remove-Item -Force $portablePath }
 Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $portablePath -CompressionLevel Optimal
 Remove-Item -Recurse -Force $staging
@@ -106,4 +107,16 @@ if (-not $iscc) {
 $iss = Join-Path $root "packaging\windows\lwengine.iss"
 & $iscc "/DAppVersion=$Version" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-"installer EXE: $(Join-Path $packageDir "LWEngine-$Version-windows-x64-setup.exe")"
+$installerPath = Join-Path $packageDir "LWEngine-$Version-windows-x64-setup.exe"
+"installer EXE: $installerPath"
+
+# Beta channel: publish SHA-256 hashes next to the artifacts so users can
+# verify the download (FR-7.1, beta channel).
+$artifacts = @($portablePath, $installerPath) | Where-Object { Test-Path $_ }
+$lines = foreach ($artifact in $artifacts) {
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $artifact).Hash.ToLowerInvariant()
+    "$hash  $(Split-Path $artifact -Leaf)"
+}
+$sumsPath = Join-Path $packageDir "SHA256SUMS.txt"
+Set-Content -Path $sumsPath -Value $lines -Encoding ASCII
+"checksums: $sumsPath"

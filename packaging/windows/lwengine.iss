@@ -39,13 +39,14 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Files]
 Source: "..\..\dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\LWEngine"; Filename: "{app}\lwe-gui.exe"; IconFilename: "{app}\lwengine.ico"
 Name: "{userdesktop}\LWEngine"; Filename: "{app}\lwe-gui.exe"; IconFilename: "{app}\lwengine.ico"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LWEngine"; ValueData: """{app}\lwed.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "LWEngine"; ValueData: """{app}\lwe-gui.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\lwe-gui.exe"; Description: "Start LWEngine now"; Flags: nowait postinstall skipifsilent

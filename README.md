@@ -342,6 +342,7 @@ Contoh:
 [general]
 pause_on_fullscreen = true
 pause_on_battery_below = 20
+crossfade_ms = 400     # transisi antar wallpaper/playlist; 0 = potong langsung
 library = ["~/Pictures/Wallpapers"]
 
 [media]
@@ -384,7 +385,7 @@ Ringkasan; detail exit criteria per milestone di [`docs/ROADMAP.md`](docs/ROADMA
 | **M0** | Fondasi workspace, config, logging, IPC skeleton, CI 3 target | ✅ Selesai |
 | **M1** | Windows shell integration (WorkerW), gambar + shader, multi-monitor | ✅ Selesai (multi-monitor & AVIF belum diuji) |
 | **M2** | Media pipeline: video, HW decode, frame pacing, auto-downscale, library watcher | ✅ Selesai (2026-12-16; 4K60 pindah ke M4) |
-| **M3** | Windows beta: power rules, autostart, installer, tray | 🚧 Berjalan (P0 inti selesai; tray/beta channel belum) |
+| **M3** | Windows beta: power rules, autostart, installer, tray | 🚧 Deliverable selesai; sisa QA manual & beta eksternal |
 | **M4** | Hardening, benchmark, dokumentasi, rilis **v1.0** | Belum mulai |
 | **M5** | Linux X11: desktop window, EWMH, `.deb` + AppImage | Belum mulai (butuh Linux) |
 | **M6** | Linux Wayland: layer-shell, prototipe GNOME/KDE | Belum mulai (butuh Linux) |

@@ -233,18 +233,18 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 ## M3 — Windows Beta
 
 **Goal:** bisa dipakai orang lain tanpa compile sendiri.
-**Status:** 🔄 berjalan — M3 P0 batch mendarat 2026-12-16. GUI `lwe-gui` sudah berfungsi (FR-5.5, FR-5.6): jendela tab Library, Monitors, Power & Media, Status; tray icon dengan menu Show window/Pause/Resume/Open config/Open config folder/Exit; folder picker native (`rfd`); grid thumbnail 128px dari folder library (PNG/JPEG/WebP in-process; video dan AVIF in-process pada build `video-ffmpeg`/rilis Windows, subprocess pada build default); drag-and-drop file (langsung assign) dan folder (tambah ke library); Power & Media menulis `config.toml` lewat `toml_edit` (komentar dan field tak dikenal dipertahankan) lalu mengirim `Reload`; `--minimized` untuk mulai di tray; auto-start `lwed` jika belum berjalan. Smoke test manual di Windows 11 (satu monitor 1920x1200, AMD iGPU): koneksi IPC, daftar folder, scan + thumbnail PNG, pilih tile + apply ke semua monitor (`lwe get` cocok). Sisa: installer per-user MSI/EXE (skrip siap, Inno Setup 6 belum terpasang), docs troubleshooting WorkerW, beta channel bertanda tangan, QA manual live power rules, dan QA manual tray/folder picker/drag-and-drop.
+**Status:** 🔄 berjalan — semua deliverable M3 sudah ada (2026-12-17). GUI `lwe-gui` sudah berfungsi (FR-5.5, FR-5.6): jendela tab Library, Monitors, Power & Media, Status; tray icon dengan menu Show window/Pause/Resume/Open config/Open config folder/Exit; folder picker native (`rfd`); grid thumbnail 128px dari folder library (PNG/JPEG/WebP in-process; video dan AVIF in-process pada build `video-ffmpeg`/rilis Windows, subprocess pada build default); drag-and-drop file (langsung assign) dan folder (tambah ke library); Power & Media menulis `config.toml` lewat `toml_edit` (komentar dan field tak dikenal dipertahankan) lalu mengirim `Reload`; `--minimized` untuk mulai di tray; auto-start `lwed` jika belum berjalan. Installer per-user EXE + portable ZIP sudah dibuat dan diuji install/uninstall silent; `lwe autostart on` dan installer memakai `lwe-gui.exe --minimized`; `SHA256SUMS.txt`, `CHANGELOG.md` di paket, dan issue template sudah ada; `docs/config-reference.md` dan troubleshooting WorkerW sudah ditulis. Sisa: QA manual live power rules, QA manual tray/folder picker/drag-and-drop, dan exit criteria beta eksternal (10 pengguna, crash-free ≥ 99%).
 
 **Deliverables**
 
 - [x] Power rules: pause fullscreen, session lock, battery threshold; state machine yang teruji + wiring backend/daemon (dites unit; QA live pending).
 - [x] Autostart per-user (tanpa admin) lewat Run key (`lwe autostart on|off|status`); `lwe-gui --minimized` mulai tersembunyi di tray (autostart GUI belum disambungkan ke flag ini).
 - [x] Supervisor + restart backoff (maks 5x/menit) + fallback ke gambar statis.
-- [ ] Installer per-user (MSI/EXE) + portable ZIP; uninstall bersih. *Skrip packaging sudah ada (`scripts/package-windows.ps1`, `packaging/windows/lwengine.iss`); portable ZIP bisa dibuat, EXE butuh Inno Setup 6 yang belum terpasang di mesin uji.*
+- [x] Installer per-user (MSI/EXE) + portable ZIP; uninstall bersih. *Diverifikasi 2026-12-17: installer 54,1 MB, portable ZIP 75,6 MB; install/uninstall silent bersih (dir, Run key, uninstall key terhapus; config user tetap).*
 - [x] `lwe doctor` lengkap (adapter, compositor, permissions, ffmpeg, attach); `lwe logs`; `lwe get`; file log terotasi.
 - [x] Tray icon minimal (pause/resume/keluar/buka config) + GUI settings `lwe-gui` (FR-5.5, FR-5.6); smoke test manual lolos, QA manual tray/folder-picker/drag-drop masih dicatat di `docs/manual-qa.md`.
-- [ ] Beta channel: build bertanda tangan hash, changelog, issue template.
-- [ ] Docs: quickstart Windows, config reference, troubleshooting WorkerW (quickstart sudah diperbarui; troubleshooting WorkerW belum).
+- [x] Beta channel: build bertanda tangan hash (`SHA256SUMS.txt`), `CHANGELOG.md` di paket, issue template di `.github/ISSUE_TEMPLATE/`.
+- [x] Docs: quickstart Windows, config reference (`docs/config-reference.md`), troubleshooting WorkerW (`docs/quickstart-win.md`).
 
 **Exit criteria**
 
@@ -323,9 +323,10 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 
 - Soak test 8 jam × (video loop, ganti wallpaper tiap 30 detik, hot-plug 20×) → nol leak.
 - Optimasi hasil profiling: frame pacing, alokasi per frame, startup < 500 ms.
-- Crossfade transition (FR-1.6) bila belum selesai di M2/M3.
-- Shader multi-pass + input tekstur (FR-2.4) bila jadwal memungkinkan.
-- Audit `unsafe`, audit dependency (`cargo deny`), audit lisensi.
+- [x] Crossfade transition (FR-1.6) — selesai di Unreleased (video→video native Windows, konten GPU, gambar→gambar, gambar↔shader; gambar↔video native Windows masih cut).
+- [ ] Shader multi-pass + input tekstur (FR-2.4) bila jadwal memungkinkan.
+- [x] Paket konten `.lwe` (FR-2.5): zip `manifest.toml` + asset, sumber `package:`.
+- [x] Audit `unsafe`, audit dependency (`cargo deny`, `deny.toml`), audit lisensi.
 - `docs/benchmarks.md` final + tabel hardware.
 - Semua dokumentasi: quickstart (Win/Linux), config reference, FAQ, troubleshooting.
 - Rilis v1.0: installer Windows, `.deb`, AppImage, AUR; checksum + signature.
@@ -351,7 +352,8 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 | FR-1.7 | post-1.0 |
 | FR-2.1, 2.3 | M1 |
 | FR-2.2 | M2 |
-| FR-2.4–2.5 | M6 (jika jadwal) |
+| FR-2.4 | M4 (jika jadwal) |
+| FR-2.5 | M4 (selesai: `.lwe`) |
 | FR-2.6–2.8 | post-1.0 |
 | FR-3.1–3.4 | M1 |
 | FR-3.5 | M2 |
@@ -378,7 +380,7 @@ Urutan pemotongan, dari yang paling aman:
 
 1. GUI settings (FR-5.6) → tetap CLI + tray.
 2. Prototipe GNOME/KDE (FR-4.7/4.8) → dokumentasikan sebagai "belum didukung".
-3. Shader multi-pass (FR-2.4) dan paket `.lwp` (FR-2.5).
+3. Shader multi-pass (FR-2.4); paket `.lwe` (FR-2.5) sudah selesai.
 4. Crossfade (FR-1.6) → cut, bukan dipaksakan setengah jadi.
 5. Jangan pernah memotong: re-attach watchdog Windows, pause fullscreen/battery, fallback statis, `lwe doctor`.
 
@@ -398,7 +400,7 @@ Urutan pemotongan, dari yang paling aman:
 
 | Area | Item |
 | --- | --- |
-| Konten | Web wallpaper (WebView2/WebKitGTK), audio-out, audio-reactive, paket `.lwp` + registry lokal |
+| Konten | Web wallpaper (WebView2/WebKitGTK), audio-out, audio-reactive, registry lokal paket `.lwe` |
 | Display | Lock screen wallpaper, screensaver, HDR/10-bit, multi-GPU pinning |
 | UX | GUI penuh, tray lanjutan, preview thumbnail, drag-and-drop |
 | Platform | GNOME/KDE native stabil, COSMIC, macOS |

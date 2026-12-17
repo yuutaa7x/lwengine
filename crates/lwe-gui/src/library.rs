@@ -20,11 +20,11 @@ use std::sync::mpsc::{self, Receiver};
 use egui::ColorImage;
 
 /// Longest thumbnail edge, in pixels.
-pub const THUMBNAIL_SIZE: u32 = 128;
+pub const THUMBNAIL_SIZE: u32 = 96;
 
 /// Upper bound on files shown in the grid, so a folder with thousands of
 /// wallpapers does not stall startup or the frame rate.
-pub const MAX_ITEMS: usize = 400;
+pub const MAX_ITEMS: usize = 200;
 
 /// Deepest folder nesting walked under a library root.
 const MAX_DEPTH: usize = 4;
@@ -34,6 +34,8 @@ const MAX_DEPTH: usize = 4;
 pub enum MediaKind {
     Image,
     Video,
+    /// `.lwe` content package (FR-2.5).
+    Package,
 }
 
 impl MediaKind {
@@ -44,6 +46,7 @@ impl MediaKind {
         match extension.as_str() {
             "png" | "jpg" | "jpeg" | "webp" | "avif" => Some(Self::Image),
             "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => Some(Self::Video),
+            "lwe" => Some(Self::Package),
             _ => None,
         }
     }
@@ -53,6 +56,7 @@ impl MediaKind {
         match self {
             Self::Image => "IMAGE",
             Self::Video => "VIDEO",
+            Self::Package => "PACKAGE",
         }
     }
 }
@@ -283,6 +287,10 @@ mod tests {
         assert_eq!(
             MediaKind::of_path(Path::new("a.mkv")),
             Some(MediaKind::Video)
+        );
+        assert_eq!(
+            MediaKind::of_path(Path::new("a.lwe")),
+            Some(MediaKind::Package)
         );
         assert_eq!(MediaKind::of_path(Path::new("notes.txt")), None);
         assert_eq!(MediaKind::of_path(Path::new("noextension")), None);

@@ -18,6 +18,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub const MIN_MEDIA_HEIGHT: u32 = 240;
 /// Largest accepted `[media] max_height`, matching 8K displays.
 pub const MAX_MEDIA_HEIGHT: u32 = 8192;
+/// Largest accepted `[general] crossfade_ms` (FR-1.6).
+pub const MAX_CROSSFADE_MS: u32 = 10_000;
 
 /// How a wallpaper is scaled to a monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -58,6 +60,8 @@ pub enum WallpaperSource {
     Image,
     Video,
     Shader,
+    /// Content package `.lwe` (zip with `manifest.toml` + assets, FR-2.5).
+    Package,
 }
 
 impl WallpaperSource {
@@ -67,6 +71,7 @@ impl WallpaperSource {
             Self::Image => "image",
             Self::Video => "video",
             Self::Shader => "shader",
+            Self::Package => "package",
         }
     }
 }
@@ -119,11 +124,12 @@ impl FromStr for WallpaperSpec {
             "image" => WallpaperSource::Image,
             "video" => WallpaperSource::Video,
             "shader" => WallpaperSource::Shader,
+            "package" => WallpaperSource::Package,
             other => {
                 return Err(ConfigError::InvalidWallpaperSpec {
                     value: value.to_owned(),
                     reason: format!(
-                        "unknown source `{other}`; expected `image`, `video`, or `shader`"
+                        "unknown source `{other}`; expected `image`, `video`, `shader`, or `package`"
                     ),
                 });
             }
@@ -175,6 +181,10 @@ pub struct General {
     pub pause_on_battery_below: u8,
     /// Folders scanned for wallpapers.
     pub library: Vec<PathBuf>,
+    /// Crossfade duration between wallpapers, in milliseconds (FR-1.6).
+    ///
+    /// `0` disables crossfade (hard cut). Defaults to 400 ms.
+    pub crossfade_ms: u32,
 }
 
 impl Default for General {
@@ -183,6 +193,7 @@ impl Default for General {
             pause_on_fullscreen: true,
             pause_on_battery_below: 20,
             library: Vec::new(),
+            crossfade_ms: 400,
         }
     }
 }
@@ -229,12 +240,42 @@ pub struct Media {
     pub hw_decode: HwDecode,
 }
 
+/// Order in which playlist items are played (FR-1.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlaylistOrder {
+    /// Play items in the order listed (default).
+    #[default]
+    Sequential,
+    /// Pick a random different item after each interval.
+    Shuffle,
+}
+
 /// Per-monitor overrides. Every field is optional so `[default]` can be sparse.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {
     pub wallpaper: Option<WallpaperSpec>,
     pub fit: Option<Fit>,
+    /// Playlist cycled on this monitor (FR-1.5). When non-empty it takes
+    /// precedence over `wallpaper`.
+    pub playlist: Vec<WallpaperSpec>,
+    /// Seconds each playlist item stays active (FR-1.5). Defaults to 60.
+    pub playlist_interval_secs: u64,
+    /// Sequential or shuffle order for the playlist (FR-1.5).
+    pub playlist_order: PlaylistOrder,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            wallpaper: None,
+            fit: None,
+            playlist: Vec::new(),
+            playlist_interval_secs: 60,
+            playlist_order: PlaylistOrder::Sequential,
+        }
+    }
 }
 
 /// Root configuration document.
@@ -248,6 +289,19 @@ pub struct Config {
     pub monitors: BTreeMap<String, MonitorConfig>,
     /// Fallback assignment for monitors without an explicit entry.
     pub default: Option<MonitorConfig>,
+}
+
+fn validate_playlist(entry: &MonitorConfig, prefix: &str) -> Result<(), ConfigError> {
+    if !entry.playlist.is_empty() && entry.playlist_interval_secs == 0 {
+        return Err(ConfigError::Invalid {
+            field: format!("{prefix}.playlist_interval_secs"),
+            reason: "playlist interval must be at least 1 second".to_owned(),
+        });
+    }
+    for (index, spec) in entry.playlist.iter().enumerate() {
+        spec.validate_for(&format!("{prefix}.playlist[{index}]"))?;
+    }
+    Ok(())
 }
 
 impl Config {
@@ -296,6 +350,15 @@ impl Config {
                 ),
             });
         }
+        if self.general.crossfade_ms > MAX_CROSSFADE_MS {
+            return Err(ConfigError::Invalid {
+                field: "general.crossfade_ms".to_owned(),
+                reason: format!(
+                    "must be between 0 and {MAX_CROSSFADE_MS}, got {}",
+                    self.general.crossfade_ms
+                ),
+            });
+        }
         for (index, path) in self.general.library.iter().enumerate() {
             if path.as_os_str().is_empty() {
                 return Err(ConfigError::Invalid {
@@ -314,9 +377,13 @@ impl Config {
             if let Some(spec) = &monitor.wallpaper {
                 spec.validate_for(&format!("monitor.\"{id}\".wallpaper"))?;
             }
+            validate_playlist(monitor, &format!("monitor.\"{id}\""))?;
         }
-        if let Some(spec) = self.default.as_ref().and_then(|m| m.wallpaper.as_ref()) {
-            spec.validate_for("default.wallpaper")?;
+        if let Some(default) = &self.default {
+            if let Some(spec) = &default.wallpaper {
+                spec.validate_for("default.wallpaper")?;
+            }
+            validate_playlist(default, "default")?;
         }
         Ok(())
     }
@@ -370,6 +437,7 @@ impl Config {
             .entry(monitor.as_str().to_owned())
             .or_default();
         entry.wallpaper = Some(spec);
+        entry.playlist.clear();
         if let Some(fit) = fit {
             entry.fit = Some(fit);
         }
@@ -379,6 +447,7 @@ impl Config {
     pub fn set_default_wallpaper(&mut self, spec: WallpaperSpec, fit: Option<Fit>) {
         let entry = self.default.get_or_insert_with(MonitorConfig::default);
         entry.wallpaper = Some(spec);
+        entry.playlist.clear();
         if let Some(fit) = fit {
             entry.fit = Some(fit);
         }
@@ -572,6 +641,9 @@ wallpaper = "hologram:x.bin"
     fn wallpaper_spec_roundtrips() {
         let spec = WallpaperSpec::from_str("shader:plasma.wgsl").expect("valid spec");
         assert_eq!(spec.to_string(), "shader:plasma.wgsl");
+        let package = WallpaperSpec::from_str("package:aurora.lwe").expect("valid package spec");
+        assert_eq!(package.source(), WallpaperSource::Package);
+        assert_eq!(package.to_string(), "package:aurora.lwe");
         assert_eq!(spec.source(), WallpaperSource::Shader);
         assert_eq!(spec.locator(), "plasma.wgsl");
     }
@@ -612,6 +684,81 @@ wallpaper = "hologram:x.bin"
             Some("image:test.png".to_owned())
         );
         assert_eq!(entry.fit, Some(Fit::Contain));
+    }
+
+    #[test]
+    fn playlist_parses_with_defaults() {
+        let config: Config = toml::from_str(
+            r#"
+[default]
+playlist = ["image:one.png", "video:two.mp4"]
+playlist_order = "shuffle"
+"#,
+        )
+        .expect("must parse");
+        let entry = config.default.as_ref().expect("default entry");
+        assert_eq!(entry.playlist.len(), 2);
+        assert_eq!(entry.playlist_interval_secs, 60);
+        assert_eq!(entry.playlist_order, PlaylistOrder::Shuffle);
+    }
+
+    #[test]
+    fn playlist_interval_zero_is_rejected() {
+        let config: Config = toml::from_str(
+            r#"
+[default]
+playlist = ["image:one.png"]
+playlist_interval_secs = 0
+"#,
+        )
+        .expect("must parse");
+        let error = config.validate().expect_err("0 must be rejected");
+        assert!(error.to_string().contains("playlist_interval_secs"));
+    }
+
+    #[test]
+    fn setting_a_wallpaper_clears_the_playlist() {
+        let mut config = Config::default();
+        let monitor: crate::monitor::MonitorId = "DP-1:0xAB".parse().expect("valid id");
+        config.monitors.insert(
+            "DP-1:0xAB".to_owned(),
+            MonitorConfig {
+                playlist: vec![WallpaperSpec::from_str("image:one.png").unwrap()],
+                ..MonitorConfig::default()
+            },
+        );
+        config.set_monitor_wallpaper(
+            &monitor,
+            WallpaperSpec::from_str("image:two.png").unwrap(),
+            None,
+        );
+        assert!(config.monitors["DP-1:0xAB"].playlist.is_empty());
+        assert_eq!(
+            config.monitors["DP-1:0xAB"]
+                .wallpaper
+                .as_ref()
+                .map(ToString::to_string),
+            Some("image:two.png".to_owned())
+        );
+    }
+
+    #[test]
+    fn crossfade_defaults_to_400_ms_and_accepts_zero() {
+        assert_eq!(Config::default().general.crossfade_ms, 400);
+        let old: Config =
+            toml::from_str("[general]\npause_on_fullscreen = true\n").expect("old config");
+        assert_eq!(old.general.crossfade_ms, 400);
+        let off: Config = toml::from_str("[general]\ncrossfade_ms = 0\n").expect("zero");
+        off.validate().expect("zero disables crossfade");
+        assert_eq!(off.general.crossfade_ms, 0);
+    }
+
+    #[test]
+    fn crossfade_over_the_maximum_is_rejected() {
+        let mut config = Config::default();
+        config.general.crossfade_ms = MAX_CROSSFADE_MS + 1;
+        let error = config.validate().expect_err("too long must fail");
+        assert!(error.to_string().contains("general.crossfade_ms"));
     }
 
     #[test]

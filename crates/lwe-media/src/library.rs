@@ -39,7 +39,7 @@ pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm"];
 const INDEX_FILE_NAME: &str = "library.json";
 
 /// Bumped when the on-disk shape changes; older documents are rebuilt.
-const INDEX_VERSION: u32 = 1;
+const INDEX_VERSION: u32 = 2;
 
 /// Guard rails so one huge or deeply nested folder cannot exhaust memory.
 const MAX_DEPTH: usize = 16;
@@ -51,6 +51,8 @@ const MAX_ENTRIES: usize = 100_000;
 pub enum MediaKind {
     Image,
     Video,
+    /// `.lwe` content package (FR-2.5).
+    Package,
 }
 
 /// One indexed file.
@@ -123,6 +125,9 @@ pub fn media_kind(path: &Path) -> Option<MediaKind> {
     }
     if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
         return Some(MediaKind::Video);
+    }
+    if extension == crate::package::PACKAGE_EXTENSION {
+        return Some(MediaKind::Package);
     }
     None
 }
@@ -532,6 +537,8 @@ mod tests {
         assert_eq!(media_kind(Path::new("A.PNG")), Some(MediaKind::Image));
         assert_eq!(media_kind(Path::new("a.JpEg")), Some(MediaKind::Image));
         assert_eq!(media_kind(Path::new("a.WEBM")), Some(MediaKind::Video));
+        assert_eq!(media_kind(Path::new("a.lwe")), Some(MediaKind::Package));
+        assert_eq!(media_kind(Path::new("a.LWE")), Some(MediaKind::Package));
         assert_eq!(media_kind(Path::new("a.txt")), None);
         assert_eq!(media_kind(Path::new("no-extension")), None);
     }

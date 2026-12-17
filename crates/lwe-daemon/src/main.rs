@@ -389,17 +389,28 @@ fn apply_static_fallback(config_path: &Path) {
         }
     }
 
+    let out_dir = lwe_core::paths::cache_dir().unwrap_or_else(|_| config_dir.clone());
     for spec in specs {
-        if spec.source() != WallpaperSource::Image {
-            continue;
-        }
         let Ok(path) = resolve_locator(&spec, &config.general.library, &config_dir) else {
             continue;
         };
-        let Ok(frame) = lwe_media::image::load_image_capped(&path, config.media.max_height) else {
+        let image_path = match spec.source() {
+            WallpaperSource::Image => path,
+            WallpaperSource::Package => {
+                let Ok(package) = lwe_media::package::extract(&path, &out_dir) else {
+                    continue;
+                };
+                if package.manifest.kind != lwe_media::package::PackageKind::Image {
+                    continue;
+                }
+                package.entry
+            }
+            _ => continue,
+        };
+        let Ok(frame) = lwe_media::image::load_image_capped(&image_path, config.media.max_height)
+        else {
             continue;
         };
-        let out_dir = lwe_core::paths::cache_dir().unwrap_or_else(|_| config_dir.clone());
         if std::fs::create_dir_all(&out_dir).is_err() {
             continue;
         }
@@ -1194,11 +1205,13 @@ mod tests {
             lwe_core::config::MonitorConfig {
                 wallpaper: None,
                 fit: Some(lwe_core::config::Fit::Stretch),
+                ..Default::default()
             },
         );
         config.default = Some(lwe_core::config::MonitorConfig {
             wallpaper: Some("shader:plasma".parse().expect("spec")),
             fit: None,
+            ..Default::default()
         });
         config.save(&config_path).expect("must save config");
 

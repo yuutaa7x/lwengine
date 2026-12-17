@@ -74,6 +74,41 @@ lwe reload         # baca ulang config dari disk (setelah ubah config.toml)
 
 Pause juga menghentikan worker decode video; resume lanjut dari posisi playback yang tersisa.
 
+### Playlist (FR-1.5)
+
+Playlist diatur per monitor atau lewat `[default]` di `config.toml`:
+
+```toml
+[default]
+playlist = ["video:aurora.mp4", "image:senja.png"]
+playlist_interval_secs = 60      # default 60
+playlist_order = "sequential"    # atau "shuffle"
+```
+
+Jika `playlist` tidak kosong, daemon mengganti item setelah interval. `lwe set`
+menghapus playlist supaya wallpaper tunggal langsung berlaku. Kalau `pause` atau
+aturan fullscreen/baterai aktif, playlist juga berhenti berputar.
+
+### Crossfade (FR-1.6)
+
+Durasi transisi diatur global di `[general]`:
+
+```toml
+[general]
+crossfade_ms = 400   # default 400 ms, 0 = potong langsung (cut)
+```
+
+Crossfade berlaku saat wallpaper atau item playlist berganti:
+
+- video → video di Windows (presenter D3D11 native) dan shader/konten GPU lain
+  di renderer `wgpu`;
+- gambar diam di Windows tetap digambar oleh desktop OS di luar transisi;
+  saat crossfade aktif gambar dirender sebentar lewat GPU lalu diserahkan ke OS.
+  Transisi gambar↔gambar dan gambar↔shader sudah ber-crossfade; gambar↔video
+  native Windows masih potong langsung.
+
+Di GUI, nilai ini ada di tab **Power & Media**.
+
 ### Log dan diagnostik
 
 ```bash

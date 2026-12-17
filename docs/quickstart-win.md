@@ -37,7 +37,7 @@ lwe doctor              # cek config, folder library, dan status daemon
 | `lwe library list [--json]` | Daftar folder library dan apakah foldernya masih ada. |
 | `lwe library scan [--json]` | Hitung file media yang didukung (PNG/JPEG/WebP, MP4/MOV/WebM) di setiap folder. |
 | `lwe pause` / `lwe resume` | Hentikan / lanjutkan render tanpa mengubah config. Pause otomatis ikut aturan `[general]` (fullscreen, sesi terkunci, layar mati, battery). |
-| `lwe autostart on\|off\|status` | Jalankan `lwed` saat login (Run key per-user, tanpa admin). `on` mencari `lwed.exe` di folder yang sama dengan `lwe.exe`. |
+| `lwe autostart on\|off\|status` | Jalankan LWEngine saat login (Run key per-user, tanpa admin). `on` memakai `lwe-gui.exe --minimized` bila ada di folder yang sama dengan `lwe.exe` (GUI mulai di tray dan menyalakan `lwed`), atau `lwed.exe` bila GUI tidak ada. |
 | `lwe reload` | Baca ulang `config.toml` dari disk. |
 | `lwe config path` / `show` / `validate` | Lokasi config, isi efektif, dan validasi. |
 | `lwe doctor [--json]` | Diagnosa instalasi: config, library, izin tulis, ffmpeg, daemon, adapter GPU, compositor, status attach; exit non-zero kalau ada check yang gagal. |
@@ -62,7 +62,7 @@ daemon tetap jalan dan scan manual dipakai.
 ## Kalau ada masalah
 
 - `lwe: failed to reach lwed; is the daemon running?` — jalankan `lwed`.
-- `lwe autostart on` gagal `lwed.exe not found next to lwe` — letakkan `lwed.exe` dan `lwe.exe` dalam satu folder, atau pakai installer/portable ZIP.
+- `lwe autostart on` gagal `lwed.exe not found next to lwe` — letakkan `lwed.exe`, `lwe.exe`, dan `lwe-gui.exe` dalam satu folder, atau pakai installer/portable ZIP.
 
 ## Packaging (FR-7.1)
 
@@ -73,11 +73,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-windows.ps1
 Skrip membangun portable ZIP di `target\package\` dan, kalau Inno Setup 6
 (`ISCC.exe`) terpasang, membuat installer EXE per-user dari
 `packaging\windows\lwengine.iss` (tanpa UAC; install ke
-`%LOCALAPPDATA%\Programs\LWEngine`; autostart opsional lewat HKCU Run).
-Rilis Windows default dibangun dengan `--features video-ffmpeg` dan membundel
-DLL FFmpeg, jadi installer dan portable ZIP bisa dipakai tanpa `ffmpeg.exe`
-eksternal. Portable ZIP dan installer EXE sudah diverifikasi di mesin uji
-(Inno Setup 6 terpasang; lihat `docs/manual-qa.md`).
+`%LOCALAPPDATA%\Programs\LWEngine`; autostart opsional lewat HKCU Run dengan
+`lwe-gui.exe --minimized`). Rilis Windows default dibangun dengan
+`--features video-ffmpeg` dan membundel DLL FFmpeg, jadi installer dan portable
+ZIP bisa dipakai tanpa `ffmpeg.exe` eksternal. Kedua artefak membawa
+`CHANGELOG.md`, dan skrip menulis `SHA256SUMS.txt` di `target\package\`.
+
+Verifikasi unduhan (PowerShell):
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\LWEngine-0.1.0-windows-x64-setup.exe
+# bandingkan dengan baris di SHA256SUMS.txt
+```
+
+Portable ZIP dan installer EXE sudah diverifikasi di mesin uji (install silent,
+uninstall bersih; lihat `docs/manual-qa.md`). Masalah bisa dilaporkan lewat
+issue template di `.github/ISSUE_TEMPLATE/`.
 - `folder ... does not exist` — path salah atau drive belum ter-mount.
 - `wallpaper ... not found` — cek `lwe library list`, lalu pakai path absolut.
 
@@ -110,14 +121,32 @@ eksternal. Portable ZIP dan installer EXE sudah diverifikasi di mesin uji
   - Jangan panggil `SetForegroundWindow` pada window wallpaper
   - Verifikasi dengan `lwe status --json` — cek field `backend`
 
+### Wallpaper hilang setelah toggle "Show desktop icons"
+
+- **Gejala:** Wallpaper hilang saat ikon desktop disembunyikan/ditampilkan lagi
+- **Penyebab:** Explorer membuat ulang `WorkerW` saat toggle
+- **Solusi:**
+  1. Daemon mendeteksi `ShellRestarted` dan menempel ulang otomatis (backoff 250 ms → 2 s)
+  2. Tunggu beberapa detik; kalau belum kembali, cek `lwe logs`
+  3. Restart `lwed` bila perlu
+
+### Gambar diam tidak muncul di Windows 11 24H2
+
+- **Gejala:** Video/shader tampil, tetapi gambar diam tidak terlihat di belakang ikon
+- **Penyebab:** Windows 11 24H2 menggambar wallpaper desktop di lapisan komposisi di atas window GDI
+- **Solusi:**
+  - Ini perilaku yang diharapkan: gambar diam diserahkan ke wallpaper desktop OS (ADR-0007), jadi tetap tampil di belakang ikon
+  - `fit` tidak berlaku untuk gambar diam; Windows memakai gaya wallpaper milik user
+  - Saat `lwed` berhenti atau konten berganti, wallpaper desktop yang aktif sebelum `lwed` start dikembalikan
+
 ### DPI awareness / render blurry
 
 - **Gejala:** Wallpaper blurry di monitor DPI tinggi
-- **Penyebab:** DPI awareness V2 diset saat runtime, bukan via manifest
+- **Penyebab:** Manifest `PerMonitorV2` sudah ada di build rilis, tetapi multi-monitor mixed-DPI belum diuji di mesin uji
 - **Solusi:**
-  - Ini adalah keterbatasan M3, akan diperbaiki di rilis berikutnya
-  - Sementara, pastikan monitor scale = 1.0x (100%) di Windows Settings
-  - Multi-monitor mixed-DPI belum diuji
+  - Pastikan memakai build terbaru (`lwe doctor` menampilkan versi)
+  - Sementara, set monitor scale = 1.0x (100%) di Windows Settings
+  - Laporkan konfigurasi monitor/DPI saat membuka issue
 
 ### Wallpaper tidak kembali setelah lock screen
 

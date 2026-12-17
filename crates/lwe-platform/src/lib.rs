@@ -265,6 +265,9 @@ pub struct BackendCapabilities {
     pub session_events: bool,
     pub fullscreen_detection: bool,
     pub shell_restart_events: bool,
+    /// The backend can hand a still image to the OS desktop wallpaper
+    /// (ADR-0007). Without it still images render through the GPU.
+    pub desktop_wallpaper: bool,
 }
 
 /// Events a backend reports to the daemon loop.
@@ -360,6 +363,17 @@ pub trait DisplayBackend: Send + fmt::Debug {
         Ok(false)
     }
 
+    /// Fade from the last native video frame on `surface` into the next one
+    /// presented there (FR-1.6).
+    ///
+    /// Called before a new video replaces the current one so the native
+    /// presenter can blend the old frame with the incoming frames. Backends
+    /// without a native video presenter, and calls with `duration_ms == 0`, are
+    /// no-ops (hard cut).
+    fn begin_video_crossfade(&mut self, surface: SurfaceHandle, duration_ms: u32) {
+        let _ = (surface, duration_ms);
+    }
+
     /// Release any native video presenter / swapchain resources for `surface`
     /// (or all surfaces when `surface` is `None`).
     fn release_video_presenter(&mut self, surface: Option<SurfaceHandle>) {
@@ -382,15 +396,6 @@ pub trait DisplayBackend: Send + fmt::Debug {
     /// [`Self::set_desktop_wallpaper`] call. Called when other content takes
     /// over and on shutdown (INV-11).
     fn restore_desktop_wallpaper(&mut self) {}
-
-    /// Adopt a stale backup path as the wallpaper to restore on exit, without
-    /// painting it now.
-    ///
-    /// Win32 only: the default implementation is a no-op on other backends.
-    #[cfg(all(windows, feature = "backend-win32"))]
-    fn restore_desktop_wallpaper_on_exit(&mut self, _path: Option<std::path::PathBuf>) {}
-    #[cfg(not(all(windows, feature = "backend-win32")))]
-    fn restore_desktop_wallpaper_on_exit(&mut self, _path: Option<std::path::PathBuf>) {}
 
     fn has_painted_this_session(&self) -> bool {
         false

@@ -1,0 +1,75 @@
+name: Bug report
+description: Laporkan masalah pada LWEngine (beta Windows)
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Terima kasih sudah mencoba LWEngine. Isi detail di bawah supaya masalah
+        bisa direproduksi. Jangan unggah wallpaper atau file pribadi.
+  - type: input
+    id: version
+    attributes:
+      label: Versi LWEngine
+      description: Dari nama file installer/portable ZIP, atau output `lwe status --json`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Versi Windows
+      placeholder: "Windows 11 24H2 (build 26100)"
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU / driver
+      description: Output `lwe doctor` bagian adapter GPU.
+      placeholder: "AMD Radeon(TM) Graphics, driver 31.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: content
+    attributes:
+      label: Jenis konten
+      options:
+        - Gambar diam (PNG/JPEG/WebP/AVIF)
+        - Video
+        - Shader
+        - Playlist / crossfade
+        - GUI / tray
+        - Installer / uninstall
+        - Lainnya
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Langkah reproduksi
+      placeholder: |
+        1. Jalankan lwe-gui.exe
+        2. Pilih wallpaper video ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Yang diharapkan
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Yang terjadi
+      description: Sertakan pesan error atau potongan `lwe logs --tail 50` bila ada.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Info tambahan
+      description: Jumlah monitor, skala DPI, atau hal lain yang relevan.

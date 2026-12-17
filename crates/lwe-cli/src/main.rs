@@ -802,11 +802,26 @@ const AUTOSTART_VALUE: &str = "LWEngine";
 /// Path to `lwed.exe` next to the running `lwe.exe`.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn lwed_path() -> anyhow::Result<std::path::PathBuf> {
+    sibling_path(if cfg!(windows) { "lwed.exe" } else { "lwed" })
+}
+
+/// Path to `lwe-gui.exe` next to the running `lwe.exe`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn gui_path() -> anyhow::Result<std::path::PathBuf> {
+    sibling_path(if cfg!(windows) {
+        "lwe-gui.exe"
+    } else {
+        "lwe-gui"
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sibling_path(name: &str) -> anyhow::Result<std::path::PathBuf> {
     let exe = std::env::current_exe().context("resolving the current executable")?;
     let dir = exe
         .parent()
         .context("the current executable has no parent directory")?;
-    Ok(dir.join(if cfg!(windows) { "lwed.exe" } else { "lwed" }))
+    Ok(dir.join(name))
 }
 
 /// Parse the command line out of `reg query` output.
@@ -828,15 +843,22 @@ fn autostart(command: AutostartCommand, json: bool) -> anyhow::Result<()> {
     #[cfg(windows)]
     {
         let lwed = lwed_path()?;
+        let gui = gui_path()?;
         match command {
             AutostartCommand::On => {
-                if !lwed.is_file() {
+                // Prefer the tray GUI started hidden: it starts `lwed` itself
+                // and gives the user a way to open settings. Fall back to the
+                // daemon when the GUI is not installed next to `lwe`.
+                let command_line = if gui.is_file() {
+                    format!("\"{}\" --minimized", gui.display())
+                } else if lwed.is_file() {
+                    format!("\"{}\"", lwed.display())
+                } else {
                     bail!(
-                        "{} not found next to lwe; build or install lwed first",
+                        "{} not found next to lwe; build or install lwed or lwe-gui first",
                         lwed.display()
                     );
-                }
-                let command_line = format!("\"{}\"", lwed.display());
+                };
                 let output = std::process::Command::new("reg")
                     .args([
                         "add",

@@ -6,9 +6,10 @@
 //! Power & Media tab (followed by `Reload`, so the daemon still validates and
 //! applies the change; see `config_edit`).
 //!
-//! Layout: a tabbed settings window (Library, Monitors, Power & Media, Status)
-//! plus a tray icon that can pause/resume, open the config, show the window,
-//! and exit. Closing the window hides it to the tray; only Exit quits.
+//! Layout: a Fluent-style settings window with a left navigation rail
+//! (Library, Monitors, Power & Media, Status) plus a tray icon that can
+//! pause/resume, open the config, show the window, and exit. Closing the
+//! window hides it to the tray; only Exit quits.
 //!
 //! FR-5.5 (tray icon), FR-5.6 (GUI settings), FR-5.7 (drag-and-drop and
 //! preview thumbnails).
@@ -19,22 +20,25 @@
 mod config_edit;
 mod ipc;
 mod library;
+mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use eframe::{App, NativeOptions};
 use egui::{
-    Align, CentralPanel, Color32, Context, Layout, RichText, ScrollArea, TextureHandle,
-    TextureOptions, TopBottomPanel, Ui, Vec2,
+    Align, Align2, CentralPanel, Color32, Context, CornerRadius, FontId, Layout, RichText,
+    ScrollArea, Stroke, StrokeKind, TextureHandle, TextureOptions, TopBottomPanel, Ui, Vec2,
 };
 use lwe_core::config::{Fit, HwDecode, WallpaperSource, WallpaperSpec};
 use lwe_core::ipc::{AssignmentEntry, Command as IpcCommand, LibraryFolder, Payload};
 use lwe_core::monitor::MonitorInfo;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use theme::{CARD_RADIUS, NavIcon, Palette, SidebarIcon};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use ipc::{CallKind, IpcClient};
@@ -44,10 +48,17 @@ use library::{MediaItem, MediaKind, ScanEvent, ScanHandle};
 const STATUS_REFRESH: Duration = Duration::from_secs(1);
 /// How often the status is polled while hidden in the tray.
 const STATUS_REFRESH_HIDDEN: Duration = Duration::from_secs(5);
+/// While hidden, wake the eframe window this often so IPC replies, the hidden
+/// status refresh, and tray menu state stay in sync.
+const HIDDEN_WAKE_INTERVAL: Duration = Duration::from_millis(500);
+/// Step used to check the shutdown flag without delaying exit.
+const WAKE_POLL_STEP: Duration = Duration::from_millis(100);
 /// How often monitors and assignments are polled.
 const LIST_REFRESH: Duration = Duration::from_secs(3);
-/// Edge of a thumbnail tile, in points.
+/// Edge of a thumbnail image inside a tile, in points.
 const TILE: f32 = 128.0;
+/// Total size of a library tile: image box, padding, and two caption lines.
+const TILE_CELL: Vec2 = Vec2::new(TILE + 24.0, TILE + 80.0);
 /// A successful notice fades after this long; errors stay until replaced.
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 /// Thumbnail messages processed per frame, so a large library does not stall
@@ -60,6 +71,13 @@ enum Tab {
     Monitors,
     PowerMedia,
     Status,
+}
+
+/// A tray event forwarded from the global tray handlers into the app, so the
+/// handlers can also wake a hidden window.
+enum TrayEvent {
+    Menu(MenuEvent),
+    Icon(TrayIconEvent),
 }
 
 /// A command raised by the UI and carried out after rendering, so widgets can
@@ -82,6 +100,7 @@ enum Action {
         all: bool,
     },
     SaveSettings,
+    ResetConfig,
     Rescan,
     DropPaths(Vec<PathBuf>),
     RequestDelete {
@@ -91,6 +110,10 @@ enum Action {
         path: PathBuf,
     },
     CancelDelete,
+    Refresh,
+    ToggleTheme,
+    ToggleAccent,
+    ToggleSidebar,
 }
 
 /// Bridge between `lwe_core::ipc::Payload::Status` and the window, so the
@@ -130,13 +153,30 @@ struct Notice {
     at: Instant,
 }
 
-struct TrayMenuIds {
-    show: MenuId,
-    pause: MenuId,
-    resume: MenuId,
-    open_config: MenuId,
-    open_folder: MenuId,
-    exit: MenuId,
+/// Handles to the tray menu items, kept so their enabled state and status
+/// line can follow the daemon state while the window is hidden.
+struct TrayMenu {
+    show: MenuItem,
+    status: MenuItem,
+    pause: MenuItem,
+    resume: MenuItem,
+    open_config: MenuItem,
+    open_folder: MenuItem,
+    exit: MenuItem,
+}
+
+impl TrayMenu {
+    fn new() -> Self {
+        Self {
+            show: MenuItem::new("Show window", true, None),
+            status: MenuItem::new("lwed offline", false, None),
+            pause: MenuItem::new("Pause wallpaper", true, None),
+            resume: MenuItem::new("Resume wallpaper", false, None),
+            open_config: MenuItem::new("Open config", true, None),
+            open_folder: MenuItem::new("Open config folder", true, None),
+            exit: MenuItem::new("Exit", true, None),
+        }
+    }
 }
 
 struct LweApp {
@@ -168,8 +208,24 @@ struct LweApp {
     /// File waiting for the user to confirm permanent deletion.
     pending_delete: Option<PathBuf>,
     notice: Option<Notice>,
+    dark: bool,
+    use_windows_accent: bool,
+    sidebar_collapsed: bool,
+    /// When the current page was selected; drives the fade/slide-in.
+    page_switched_at: Instant,
+    palette: Palette,
+    logo: Option<TextureHandle>,
     tray: Option<TrayIcon>,
-    tray_menu: TrayMenuIds,
+    tray_menu: TrayMenu,
+    /// Native window handle, used to wake eframe while the window is hidden.
+    hwnd: isize,
+    /// Shared with the tray handlers and wake thread so they know whether the
+    /// window is hidden in the tray.
+    hidden_flag: Arc<AtomicBool>,
+    /// Set when the app is torn down so the wake thread can stop.
+    shutdown: Arc<AtomicBool>,
+    /// Tray events forwarded by the global tray handlers.
+    tray_events: Receiver<TrayEvent>,
     last_tooltip: String,
     last_status: Instant,
     last_lists: Instant,
@@ -179,15 +235,28 @@ struct LweApp {
 
 impl LweApp {
     fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        // A dark theme suits a wallpaper app and keeps the preview tiles
+        // Follow the Windows app theme on first start; the sidebar toggle can
+        // still override it for the session. Dark keeps the preview tiles
         // readable regardless of the wallpaper colours.
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        theme::install_fonts(&cc.egui_ctx);
+        let dark = theme::system_prefers_dark();
+        let use_windows_accent = true;
+        let palette = theme::apply(&cc.egui_ctx, dark, use_windows_accent);
+        let logo = app_icon().ok().map(|(rgba, width, height)| {
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &rgba);
+            cc.egui_ctx
+                .load_texture("lwengine-logo", image, TextureOptions::LINEAR)
+        });
 
+        let hwnd = creation_window_hwnd(cc);
+        let hidden_flag = Arc::new(AtomicBool::new(start_minimized));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let tray_events = install_tray_handlers(hwnd);
+        spawn_hidden_wake_thread(hwnd, Arc::clone(&hidden_flag), Arc::clone(&shutdown));
         let client = IpcClient::spawn();
-        let (tray, tray_menu) = match build_tray() {
-            Some((tray, menu)) => (Some(tray), menu),
-            None => (None, TrayMenuIds::placeholder()),
-        };
+        let tray_menu = TrayMenu::new();
+        let tray = build_tray(&tray_menu);
 
         let mut app = Self {
             client,
@@ -213,8 +282,18 @@ impl LweApp {
             folder_pick: None,
             pending_delete: None,
             notice: None,
+            dark,
+            use_windows_accent,
+            sidebar_collapsed: false,
+            page_switched_at: Instant::now(),
+            palette,
+            logo,
             tray,
             tray_menu,
+            hwnd,
+            hidden_flag,
+            shutdown,
+            tray_events,
             last_tooltip: String::new(),
             last_status: Instant::now() - STATUS_REFRESH,
             last_lists: Instant::now() - LIST_REFRESH,
@@ -286,37 +365,128 @@ impl LweApp {
 
     fn handle_tray_events(&mut self, ctx: &Context) {
         let mut show = false;
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            let id = &event.id;
-            if *id == self.tray_menu.show {
-                show = true;
-            } else if *id == self.tray_menu.pause {
-                self.client.send(CallKind::Action, IpcCommand::Pause);
-            } else if *id == self.tray_menu.resume {
-                self.client.send(CallKind::Action, IpcCommand::Resume);
-            } else if *id == self.tray_menu.open_config {
-                self.execute(Action::OpenConfig);
-            } else if *id == self.tray_menu.open_folder {
-                self.execute(Action::OpenConfigFolder);
-            } else if *id == self.tray_menu.exit {
-                self.quitting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        while let Ok(event) = self.tray_events.try_recv() {
+            match event {
+                TrayEvent::Menu(event) => {
+                    let id = &event.id;
+                    if *id == *self.tray_menu.show.id() {
+                        show = true;
+                    } else if *id == *self.tray_menu.pause.id() {
+                        self.request_pause(ctx, true);
+                    } else if *id == *self.tray_menu.resume.id() {
+                        self.request_pause(ctx, false);
+                    } else if *id == *self.tray_menu.open_config.id() {
+                        self.open_config_file();
+                    } else if *id == *self.tray_menu.open_folder.id() {
+                        self.open_config_folder();
+                    } else if *id == *self.tray_menu.exit.id() {
+                        self.quit(ctx);
+                    }
+                }
+                TrayEvent::Icon(event) => {
+                    if tray_icon_shows_window(&event) {
+                        show = true;
+                    }
+                }
             }
         }
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                show = true;
-            }
+        if show && !self.quitting {
+            self.show_window(ctx);
         }
-        if show {
-            self.hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Bring the settings window back from hidden-to-tray or minimized state.
+    fn show_window(&mut self, ctx: &Context) {
+        self.hidden = false;
+        self.hidden_flag.store(false, Ordering::Relaxed);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Pause or resume the daemon from the tray menu.
+    fn request_pause(&mut self, ctx: &Context, pause: bool) {
+        if !self.online {
+            self.notice_err("lwed is offline; cannot change the wallpaper state");
+            return;
+        }
+        let command = if pause {
+            IpcCommand::Pause
+        } else {
+            IpcCommand::Resume
+        };
+        self.client.send(CallKind::Action, command);
+        self.notice_ok(if pause {
+            "pausing wallpaper"
+        } else {
+            "resuming wallpaper"
+        });
+        ctx.request_repaint();
+    }
+
+    /// Quit the GUI process and remove the tray icon immediately so it does
+    /// not linger in the notification area.
+    fn quit(&mut self, ctx: &Context) {
+        self.quitting = true;
+        self.tray = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        ctx.request_repaint();
+        // The window may be hidden, where `request_repaint` alone cannot
+        // deliver the follow-up frame that completes the close.
+        wake_window(self.hwnd);
+    }
+
+    /// Config path known to the GUI, or the platform default when `lwed` has
+    /// not answered yet.
+    fn effective_config_path(&self) -> Option<PathBuf> {
+        choose_config_path(
+            self.config_path.clone(),
+            lwe_core::paths::config_file().ok(),
+        )
+    }
+
+    fn open_config_file(&mut self) {
+        match self.effective_config_path() {
+            Some(path) => {
+                if let Err(error) = open_path(&path) {
+                    self.notice_err(error);
+                }
+            }
+            None => self.notice_err("the config path is not known yet"),
+        }
+    }
+
+    fn open_config_folder(&mut self) {
+        let Some(dir) = self
+            .effective_config_path()
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+        else {
+            self.notice_err("the config path is not known yet");
+            return;
+        };
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.notice_err(format!("cannot create {}: {error}", dir.display()));
+            return;
+        }
+        if let Err(error) = open_path(&dir) {
+            self.notice_err(error);
+        }
+    }
+
+    /// Keep the tray menu status line and Pause/Resume entries in sync with
+    /// the daemon state.
+    fn sync_tray_menu(&mut self) {
+        let paused = self.status.as_ref().is_some_and(|status| status.paused);
+        let state = tray_menu_state(self.online, paused);
+        if self.tray_menu.status.text() != state.status {
+            self.tray_menu.status.set_text(state.status);
+        }
+        if self.tray_menu.pause.is_enabled() != state.can_pause {
+            self.tray_menu.pause.set_enabled(state.can_pause);
+        }
+        if self.tray_menu.resume.is_enabled() != state.can_resume {
+            self.tray_menu.resume.set_enabled(state.can_resume);
         }
     }
 
@@ -327,6 +497,7 @@ impl LweApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.hidden = true;
+            self.hidden_flag.store(true, Ordering::Relaxed);
         }
     }
 
@@ -643,7 +814,7 @@ impl LweApp {
         }
     }
 
-    fn execute(&mut self, action: Action) {
+    fn execute(&mut self, ctx: &Context, action: Action) {
         match action {
             Action::Send(kind, command) => self.client.send(kind, command),
             Action::PickFolder => self.pick_folder(),
@@ -651,27 +822,8 @@ impl LweApp {
                 Ok(()) => self.notice_ok("starting lwed"),
                 Err(error) => self.notice_err(error),
             },
-            Action::OpenConfig => match self.config_path.clone() {
-                Some(path) => {
-                    if let Err(error) = open_path(&path) {
-                        self.notice_err(error);
-                    }
-                }
-                None => self.notice_err("the config path is not known yet"),
-            },
-            Action::OpenConfigFolder => match self
-                .config_path
-                .as_deref()
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-            {
-                Some(dir) => {
-                    if let Err(error) = open_path(&dir) {
-                        self.notice_err(error);
-                    }
-                }
-                None => self.notice_err("the config path is not known yet"),
-            },
+            Action::OpenConfig => self.open_config_file(),
+            Action::OpenConfigFolder => self.open_config_folder(),
             Action::ApplySelection { monitor } => match self.selection.clone() {
                 Some(selection) => match parse_spec(&selection) {
                     Ok(spec) => self.apply_spec(spec, monitor),
@@ -690,6 +842,7 @@ impl LweApp {
                 );
             }
             Action::SaveSettings => self.save_settings(),
+            Action::ResetConfig => self.reset_config(),
             Action::Rescan => {
                 self.scanned_folders.clear();
                 self.start_scan();
@@ -705,6 +858,16 @@ impl LweApp {
             }
             Action::ConfirmDelete { path } => self.delete_library_file(&path),
             Action::CancelDelete => self.pending_delete = None,
+            Action::Refresh => self.refresh_all(),
+            Action::ToggleTheme => {
+                self.dark = !self.dark;
+                self.palette = theme::apply(ctx, self.dark, self.use_windows_accent);
+            }
+            Action::ToggleAccent => {
+                self.use_windows_accent = !self.use_windows_accent;
+                self.palette = theme::apply(ctx, self.dark, self.use_windows_accent);
+            }
+            Action::ToggleSidebar => self.sidebar_collapsed = !self.sidebar_collapsed,
         }
     }
 
@@ -787,6 +950,37 @@ impl LweApp {
         }
     }
 
+    fn reset_config(&mut self) {
+        let path = self.config_path.clone();
+        let Some(path) = path else {
+            self.notice_err("the config path is not known yet");
+            return;
+        };
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                if let Ok(settings) = config_edit::load(&path) {
+                    self.settings = Some(SettingsState {
+                        original: settings.clone(),
+                        current: settings,
+                    });
+                }
+                self.notice_ok("config deleted; reloading lwed with defaults");
+                self.client.send(CallKind::Action, IpcCommand::Reload);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(settings) = config_edit::load(&path) {
+                    self.settings = Some(SettingsState {
+                        original: settings.clone(),
+                        current: settings,
+                    });
+                }
+                self.notice_ok("config already absent; reloading lwed with defaults");
+                self.client.send(CallKind::Action, IpcCommand::Reload);
+            }
+            Err(error) => self.notice_err(format!("cannot delete the config: {error}")),
+        }
+    }
+
     fn save_settings(&mut self) {
         let path = self.config_path.clone();
         let Some(path) = path else {
@@ -806,202 +1000,334 @@ impl LweApp {
         }
     }
 
-    fn ui_top_bar(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
-        TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading("LWEngine");
-                ui.separator();
-                ui.selectable_value(&mut self.tab, Tab::Library, "Library");
-                ui.selectable_value(&mut self.tab, Tab::Monitors, "Monitors");
-                ui.selectable_value(&mut self.tab, Tab::PowerMedia, "Power & Media");
-                ui.selectable_value(&mut self.tab, Tab::Status, "Status");
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let (online_color, tip) = if self.online {
-                        (Color32::from_rgb(0x3f, 0xb9, 0x50), "lwed is connected")
-                    } else {
-                        (Color32::from_rgb(0xd9, 0x3b, 0x3b), "lwed is not running")
-                    };
-                    ui.label(RichText::new("●").color(online_color))
-                        .on_hover_text(tip);
-                    ui.separator();
-                    if ui.button("Refresh").clicked() {
-                        actions.push(Action::Send(CallKind::Status, IpcCommand::Status));
-                        actions.push(Action::Send(CallKind::Monitors, IpcCommand::ListMonitors));
-                        actions.push(Action::Send(
-                            CallKind::Assignments,
-                            IpcCommand::GetWallpaper { monitor: None },
-                        ));
-                        actions.push(Action::Send(CallKind::Library, IpcCommand::LibraryList));
+    fn ui_sidebar(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let p = self.palette;
+        // Animate the rail width so collapse/expand slides instead of snapping.
+        let expand = ctx.animate_bool_with_time_and_easing(
+            egui::Id::new("sidebar_expand"),
+            !self.sidebar_collapsed,
+            0.24,
+            theme::ease_out,
+        );
+        let compact = expand < 0.5;
+        let width = egui::lerp(64.0..=220.0, expand);
+        let side_margin = egui::lerp(8.0..=12.0, expand).round() as i8;
+        let margin = egui::Margin::symmetric(side_margin, 14);
+        egui::SidePanel::left("nav")
+            .resizable(false)
+            .exact_width(width)
+            .frame(egui::Frame::new().fill(p.sidebar_bg).inner_margin(margin))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let pad = ((ui.available_width() - 32.0) / 2.0).max(0.0) * (1.0 - expand);
+                    ui.add_space(pad);
+                    if theme::sidebar_toggle_button(ui, p, compact).clicked() {
+                        actions.push(Action::ToggleSidebar);
                     }
+                    if expand > 0.02 {
+                        ui.add_space(2.0);
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(expand);
+                            if let Some(logo) = &self.logo {
+                                ui.add(
+                                    egui::Image::new(egui::load::SizedTexture::new(
+                                        logo.id(),
+                                        Vec2::splat(26.0),
+                                    ))
+                                    .corner_radius(CornerRadius::same(6)),
+                                );
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("LWEngine")
+                                        .font(theme::semibold(15.0))
+                                        .color(p.text),
+                                );
+                                ui.label(RichText::new("Settings").size(11.0).color(p.muted));
+                            });
+                        });
+                    }
+                });
+                ui.add_space(if compact { 12.0 } else { 16.0 });
+
+                let items = [
+                    (Tab::Library, NavIcon::Library, "Library"),
+                    (Tab::Monitors, NavIcon::Monitors, "Monitors"),
+                    (Tab::PowerMedia, NavIcon::PowerMedia, "Power & Media"),
+                    (Tab::Status, NavIcon::Status, "Status"),
+                ];
+                for (tab, icon, label) in items {
+                    if theme::nav_item(ui, p, self.tab == tab, icon, label, expand).clicked()
+                        && self.tab != tab
+                    {
+                        self.tab = tab;
+                        self.page_switched_at = Instant::now();
+                    }
+                    ui.add_space(2.0);
+                }
+
+                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    // Status line at the very bottom.
+                    let (dot, text) = if self.online {
+                        (p.success, "lwed connected")
+                    } else {
+                        (p.danger, "lwed offline")
+                    };
+                    if compact {
+                        let pad = ((ui.available_width() - 10.0) / 2.0).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            let (rect, response) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, dot);
+                            response.on_hover_text(text);
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, dot);
+                            ui.label(RichText::new(text).size(12.0).color(p.muted));
+                        });
+                    }
+                    ui.add_space(10.0);
+                    theme::divider(ui, p);
+
+                    if compact {
+                        ui.add_space(8.0);
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Dark mode").size(13.0).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut dark = self.dark;
+                                if theme::toggle(ui, p, &mut dark).changed() {
+                                    actions.push(Action::ToggleTheme);
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Windows accent").size(13.0).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut accent = self.use_windows_accent;
+                                if theme::toggle(ui, p, &mut accent).changed() {
+                                    actions.push(Action::ToggleAccent);
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+                    }
+
                     let paused = self.status.as_ref().is_some_and(|status| status.paused);
                     let (label, command) = if paused {
                         ("Resume", IpcCommand::Resume)
                     } else {
                         ("Pause", IpcCommand::Pause)
                     };
-                    if ui.button(label).clicked() {
-                        actions.push(Action::Send(CallKind::Action, command));
+                    if compact {
+                        let pad = ((ui.available_width() - 40.0) / 2.0).max(0.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            if theme::sidebar_action_button(ui, p, SidebarIcon::Refresh)
+                                .on_hover_text("Refresh")
+                                .clicked()
+                            {
+                                actions.push(Action::Refresh);
+                            }
+                        });
+                        let icon = if paused {
+                            SidebarIcon::Play
+                        } else {
+                            SidebarIcon::Pause
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add_space(pad);
+                            if theme::sidebar_action_button(ui, p, icon)
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                actions.push(Action::Send(CallKind::Action, command));
+                            }
+                        });
+                    } else {
+                        if theme::secondary_button(ui, p, "Refresh").clicked() {
+                            actions.push(Action::Refresh);
+                        }
+                        if theme::secondary_button(ui, p, label).clicked() {
+                            actions.push(Action::Send(CallKind::Action, command));
+                        }
                     }
                 });
             });
-            ui.add_space(6.0);
-        });
     }
 
     fn ui_bottom_bar(&mut self, ctx: &Context) {
-        TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.add_space(3.0);
-            ui.horizontal(|ui| {
-                match &self.notice {
+        let p = self.palette;
+        TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.window_bg)
+                    .inner_margin(egui::Margin::symmetric(28, 8)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| match &self.notice {
                     Some(notice) => {
-                        let color = if notice.ok {
-                            Color32::from_rgb(0x3f, 0xb9, 0x50)
-                        } else {
-                            Color32::from_rgb(0xe0, 0x6c, 0x6c)
-                        };
-                        ui.label(RichText::new(&notice.text).color(color));
+                        let color = if notice.ok { p.success } else { p.danger };
+                        ui.label(RichText::new(&notice.text).size(12.0).color(color));
                     }
                     None => {
-                        ui.label(RichText::new("Ready").weak());
+                        ui.label(RichText::new("Ready").size(12.0).color(p.muted));
                     }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if self.online {
-                            "lwed connected"
-                        } else {
-                            "lwed offline"
-                        })
-                        .weak(),
-                    );
                 });
             });
-            ui.add_space(3.0);
-        });
     }
 
     fn ui_library(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.heading("Library");
-        ui.label("Folders LWEngine scans for wallpapers. Drag a folder onto the window or use Add folder.");
+        let p = self.palette;
+        theme::page_header(
+            ui,
+            p,
+            "Library",
+            "Folders LWEngine scans for wallpapers. Drag a folder onto the window or use Add folder.",
+        );
 
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.set_width(ui.available_width());
+        theme::card(ui, p, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Folders");
-                if ui.button("Add folder…").clicked() {
-                    actions.push(Action::PickFolder);
-                }
-                if ui.button("Scan").clicked() {
-                    actions.push(Action::Rescan);
-                }
+                theme::section_title(ui, p, "Folders");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::primary_button(ui, p, "Add folder…").clicked() {
+                        actions.push(Action::PickFolder);
+                    }
+                    if theme::secondary_button(ui, p, "Scan").clicked() {
+                        actions.push(Action::Rescan);
+                    }
+                });
             });
+            ui.add_space(4.0);
             match &self.library {
                 Some(library) if !library.folders.is_empty() => {
                     for folder in &library.folders {
                         ui.horizontal(|ui| {
-                            let status = if folder.exists { "ok" } else { "missing" };
-                            let mut line = format!("{}  [{status}]", folder.path);
+                            if folder.exists {
+                                theme::badge(ui, "ok", p.success);
+                            } else {
+                                theme::badge(ui, "missing", p.danger);
+                            }
+                            ui.label(RichText::new(&folder.path).size(13.0).color(p.text));
                             if let Some(files) = folder.files {
-                                line.push_str(&format!("  {files} files"));
+                                ui.label(
+                                    RichText::new(format!("{files} files"))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
                             }
-                            ui.label(line);
-                            if ui.small_button("Remove").clicked() {
-                                actions.push(Action::Send(
-                                    CallKind::Action,
-                                    IpcCommand::LibraryRemove {
-                                        path: folder.path.clone(),
-                                    },
-                                ));
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::secondary_button(ui, p, "Remove").clicked() {
+                                    actions.push(Action::Send(
+                                        CallKind::Action,
+                                        IpcCommand::LibraryRemove {
+                                            path: folder.path.clone(),
+                                        },
+                                    ));
+                                }
+                            });
                         });
                     }
                 }
                 Some(_) => {
-                    ui.label(RichText::new("No library folders yet.").weak());
+                    ui.label(RichText::new("No library folders yet.").color(p.muted));
                 }
                 None => {
-                    ui.label(RichText::new("Waiting for the daemon…").weak());
+                    ui.label(RichText::new("Waiting for the daemon…").color(p.muted));
                 }
             }
             if let Some(library) = &self.library {
                 if let Some(total) = library.total {
                     ui.label(
                         RichText::new(format!("Daemon counted {total} supported files."))
-                            .weak()
-                            .small(),
+                            .size(12.0)
+                            .color(p.muted),
                     );
                 }
                 for error in &library.errors {
-                    ui.colored_label(Color32::from_rgb(0xe0, 0x6c, 0x6c), error);
+                    ui.colored_label(p.danger, error);
                 }
             }
         });
 
         let delete_target = self.selected_library_path();
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                match &self.selection {
-                    Some(selection) => ui.label(format!("Selected: {selection}")),
-                    None => ui.label(RichText::new("Nothing selected — click a tile below").weak()),
-                };
+        ui.add_space(10.0);
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Apply wallpaper");
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                // Selection text hidden per user request.
                 egui::ComboBox::from_id_salt("fit")
+                    .width(120.0)
                     .selected_text(format!("Fit: {}", self.fit))
                     .show_ui(ui, |ui| {
                         for fit in [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Center] {
                             ui.selectable_value(&mut self.fit, fit, fit.as_str());
                         }
                     });
-                if ui.button("Apply to all monitors").clicked() {
+                if theme::primary_button(ui, p, "Apply to all monitors").clicked() {
                     actions.push(Action::ApplySelection { monitor: None });
                 }
                 let target = self.selected_monitor.clone();
-                if ui.button("Apply to selected monitor").clicked() {
+                if theme::secondary_button(ui, p, "Apply to selected monitor").clicked() {
                     actions.push(Action::ApplySelection { monitor: target });
                 }
             });
-            ui.horizontal(|ui| {
+            theme::divider(ui, p);
+            ui.horizontal_wrapped(|ui| {
                 let target = self.selected_monitor.clone();
-                if ui.button("Clear all wallpapers").clicked() {
+                if theme::secondary_button(ui, p, "Clear all wallpapers").clicked() {
                     actions.push(Action::Clear {
                         monitor: None,
                         all: true,
                     });
                 }
                 if let Some(monitor) = &target
-                    && ui
-                        .button(format!("Clear {}", self.monitor_label(monitor)))
-                        .clicked()
+                    && theme::secondary_button(
+                        ui,
+                        p,
+                        &format!("Clear {}", self.monitor_label(monitor)),
+                    )
+                    .clicked()
                 {
                     actions.push(Action::Clear {
                         monitor: Some(monitor.clone()),
                         all: false,
                     });
                 }
-                ui.separator();
-                let delete_button =
-                    ui.add_enabled(delete_target.is_some(), egui::Button::new("Delete file…"));
-                if delete_button.clicked()
-                    && let Some(path) = &delete_target
-                {
-                    actions.push(Action::RequestDelete { path: path.clone() });
-                }
-                if delete_target.is_none() {
-                    delete_button.on_hover_text("Select a wallpaper from the grid first");
-                }
+                ui.add_enabled_ui(delete_target.is_some(), |ui| {
+                    let color = if delete_target.is_some() {
+                        p.danger
+                    } else {
+                        p.muted
+                    };
+                    let delete_button =
+                        theme::secondary_button_colored(ui, p, "Delete file…", color);
+                    if delete_button.clicked()
+                        && let Some(path) = &delete_target
+                    {
+                        actions.push(Action::RequestDelete { path: path.clone() });
+                    }
+                    if delete_target.is_none() {
+                        delete_button.on_hover_text("Select a wallpaper from the grid first");
+                    }
+                });
             });
+            theme::divider(ui, p);
             ui.horizontal(|ui| {
-                ui.label("Custom spec:");
+                ui.label(RichText::new("Custom spec").size(13.0).color(p.muted));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.custom_spec)
-                        .desired_width(280.0)
+                        .desired_width(300.0)
                         .hint_text("shader:plasma or image:C:\\path.png"),
                 );
-                if ui.button("Apply").clicked() && !self.custom_spec.trim().is_empty() {
+                if theme::secondary_button(ui, p, "Apply").clicked()
+                    && !self.custom_spec.trim().is_empty()
+                {
                     let target = self.selected_monitor.clone();
                     actions.push(Action::ApplyCustomSpec {
                         spec: self.custom_spec.trim().to_owned(),
@@ -1011,19 +1337,19 @@ impl LweApp {
             });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(12.0);
         if self.scan.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Scanning library…");
+                ui.label(RichText::new("Scanning library…").color(p.muted));
             });
         }
         for error in &self.scan_errors {
-            ui.colored_label(Color32::from_rgb(0xe0, 0x6c, 0x6c), error);
+            ui.colored_label(p.danger, error);
         }
         if self.items.is_empty() {
             if self.scan.is_none() {
-                ui.label(RichText::new("No wallpapers in the library folders.").weak());
+                ui.label(RichText::new("No wallpapers in the library folders.").color(p.muted));
             }
             return;
         }
@@ -1035,114 +1361,146 @@ impl LweApp {
                     for item in &self.items {
                         let spec = spec_for_item(item);
                         let selected = self.selection.as_deref() == Some(spec.as_str());
-                        let cell = Vec2::new(TILE + 20.0, TILE + 40.0);
-                        ui.allocate_ui_with_layout(cell, Layout::top_down(Align::Center), |ui| {
-                            let border = if selected {
-                                egui::Stroke::new(2.0_f32, Color32::from_rgb(0x4f, 0x9c, 0xf5))
+                        let (rect, response) =
+                            ui.allocate_exact_size(TILE_CELL, egui::Sense::click());
+                        let hovered = response.hovered();
+                        let painter = ui.painter();
+                        let bg = if selected {
+                            if p.dark {
+                                Color32::from_rgb(0x30, 0x30, 0x30)
                             } else {
-                                egui::Stroke::NONE
-                            };
-                            let response = egui::Frame::group(ui.style())
-                                .stroke(border)
-                                .show(ui, |ui| {
-                                    ui.set_min_size(Vec2::splat(TILE));
-                                    ui.set_max_size(Vec2::splat(TILE));
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::splat(TILE),
-                                        Layout::centered_and_justified(egui::Direction::TopDown),
-                                        |ui| {
-                                            if let Some(texture) = self.thumbnails.get(&item.path) {
-                                                let size = fit_into(
-                                                    texture.size_vec2(),
-                                                    Vec2::splat(TILE),
-                                                );
-                                                ui.add(
-                                                    egui::Image::new(
-                                                        egui::load::SizedTexture::new(
-                                                            texture.id(),
-                                                            size,
-                                                        ),
-                                                    )
-                                                    .fit_to_exact_size(size),
-                                                );
-                                            } else {
-                                                let (rect, _) = ui.allocate_exact_size(
-                                                    Vec2::splat(TILE),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().rect_filled(
-                                                    rect,
-                                                    4.0,
-                                                    Color32::from_gray(38),
-                                                );
-                                                ui.painter().text(
-                                                    rect.center(),
-                                                    egui::Align2::CENTER_CENTER,
-                                                    item.kind.label(),
-                                                    egui::FontId::proportional(14.0),
-                                                    Color32::from_gray(170),
-                                                );
-                                            }
-                                        },
-                                    );
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if response.clicked() {
-                                self.selection = Some(spec.clone());
+                                Color32::from_rgb(0xef, 0xf5, 0xfb)
                             }
-                            response.on_hover_text(item.path.display().to_string());
-                            let label = truncate_name(&item.name, 18);
-                            ui.label(RichText::new(label).small().color(if selected {
-                                Color32::from_rgb(0x9c, 0xc7, 0xff)
+                        } else if hovered {
+                            p.card_hover
+                        } else {
+                            p.card_bg
+                        };
+                        let stroke = if selected {
+                            Stroke::new(2.0_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.border)
+                        };
+                        painter.rect(
+                            rect,
+                            CornerRadius::same(CARD_RADIUS),
+                            bg,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
+                        let image_rect = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(12.0, 12.0),
+                            Vec2::splat(TILE),
+                        );
+                        painter.rect_filled(
+                            image_rect,
+                            CornerRadius::same(6),
+                            if p.dark {
+                                Color32::from_rgb(0x22, 0x22, 0x22)
                             } else {
-                                ui.visuals().text_color()
-                            }));
-                        });
+                                Color32::from_rgb(0xe8, 0xe8, 0xe8)
+                            },
+                        );
+                        if let Some(texture) = self.thumbnails.get(&item.path) {
+                            let size = fit_into(texture.size_vec2(), Vec2::splat(TILE));
+                            let target = egui::Rect::from_center_size(image_rect.center(), size);
+                            painter.with_clip_rect(image_rect).image(
+                                texture.id(),
+                                target,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            painter.text(
+                                image_rect.center(),
+                                Align2::CENTER_CENTER,
+                                item.kind.label(),
+                                theme::semibold(13.0),
+                                p.muted,
+                            );
+                        }
+                        let caption = truncate_name(&file_name(&item.path), 17);
+                        painter.text(
+                            egui::pos2(rect.center().x, image_rect.bottom() + 15.0),
+                            Align2::CENTER_CENTER,
+                            caption,
+                            FontId::new(12.0, egui::FontFamily::Proportional),
+                            p.text,
+                        );
+                        painter.text(
+                            egui::pos2(rect.center().x, image_rect.bottom() + 33.0),
+                            Align2::CENTER_CENTER,
+                            item.kind.label(),
+                            FontId::new(11.0, egui::FontFamily::Proportional),
+                            p.muted,
+                        );
+                        if response.clicked() {
+                            self.selection = Some(spec.clone());
+                        }
+                        response.on_hover_text(item.path.display().to_string());
                     }
                 });
             });
     }
 
     fn ui_monitors(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.heading("Monitors");
-        ui.label("Assign a selected wallpaper per monitor, or clear a monitor's assignment.");
-        ui.add_space(6.0);
-
-        let target_choice = egui::ComboBox::from_id_salt("assign_target")
-            .selected_text(match &self.selected_monitor {
-                Some(id) => self.monitor_label(id),
-                None => "All monitors (default)".to_owned(),
-            })
-            .show_ui(ui, |ui| {
-                let mut choice = self.selected_monitor.clone();
-                ui.selectable_value(&mut choice, None, "All monitors (default)");
-                for monitor in &self.monitors {
-                    ui.selectable_value(
-                        &mut choice,
-                        Some(monitor.id.as_str().to_owned()),
-                        format!("{} ({})", monitor.name, monitor.id),
-                    );
-                }
-                choice
-            });
-        if let Some(choice) = target_choice.inner
-            && target_choice.response.changed()
-        {
-            self.selected_monitor = choice;
-        }
-        ui.label(
-            RichText::new("Drag-and-drop and 'Apply to selected monitor' use this target.")
-                .weak()
-                .small(),
+        let p = self.palette;
+        theme::page_header(
+            ui,
+            p,
+            "Monitors",
+            "Choose where a selected wallpaper goes and what each monitor shows.",
         );
-        ui.separator();
+
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Assignment target");
+            ui.add_space(6.0);
+            let target_choice = egui::ComboBox::from_id_salt("assign_target")
+                .width(280.0)
+                .selected_text(match &self.selected_monitor {
+                    Some(id) => self.monitor_label(id),
+                    None => "All monitors (default)".to_owned(),
+                })
+                .show_ui(ui, |ui| {
+                    let mut choice = self.selected_monitor.clone();
+                    ui.selectable_value(&mut choice, None, "All monitors (default)");
+                    for monitor in &self.monitors {
+                        ui.selectable_value(
+                            &mut choice,
+                            Some(monitor.id.as_str().to_owned()),
+                            format!("{} ({})", monitor.name, monitor.id),
+                        );
+                    }
+                    choice
+                });
+            if let Some(choice) = target_choice.inner
+                && target_choice.response.changed()
+            {
+                self.selected_monitor = choice;
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Drag-and-drop and 'Apply to selected monitor' use this target.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        });
+
+        ui.add_space(10.0);
 
         if self.monitors.is_empty() {
-            ui.label(RichText::new("No monitors reported yet. Is lwed running?").weak());
-            if ui.button("Refresh").clicked() {
-                actions.push(Action::Send(CallKind::Monitors, IpcCommand::ListMonitors));
-            }
+            theme::card(ui, p, |ui| {
+                ui.label(
+                    RichText::new("No monitors reported yet. Is lwed running?").color(p.muted),
+                );
+                ui.add_space(8.0);
+                if theme::secondary_button(ui, p, "Refresh").clicked() {
+                    actions.push(Action::Send(CallKind::Monitors, IpcCommand::ListMonitors));
+                }
+            });
             return;
         }
 
@@ -1152,12 +1510,19 @@ impl LweApp {
                 .assignments
                 .iter()
                 .find(|entry| entry.monitor.as_deref() == Some(id.as_str()));
-            ui.group(|ui| {
-                ui.set_width(ui.available_width());
+            let assigned = entry.and_then(|entry| entry.spec.as_ref()).is_some();
+            theme::card(ui, p, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(&monitor.name);
-                    ui.label(RichText::new(&id).weak().small());
+                    theme::section_title(ui, p, &monitor.name);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if assigned {
+                            theme::badge(ui, "assigned", p.success);
+                        } else {
+                            theme::badge(ui, "no wallpaper", p.muted);
+                        }
+                    });
                 });
+                ui.label(RichText::new(&id).size(12.0).color(p.muted));
                 let mut details = format!(
                     "{}×{} at scale {:.2}",
                     monitor.size_px.0, monitor.size_px.1, monitor.scale
@@ -1169,25 +1534,31 @@ impl LweApp {
                     ", position {},{}",
                     monitor.position.0, monitor.position.1
                 ));
-                ui.label(details);
+                ui.label(RichText::new(details).size(12.0).color(p.muted));
 
+                ui.add_space(8.0);
                 match entry.and_then(|entry| entry.spec.as_ref().map(|spec| (entry, spec))) {
                     Some((entry, spec)) => {
                         let fit = entry.fit.map(|fit| format!(" ({fit})")).unwrap_or_default();
-                        ui.label(format!("Wallpaper: {spec}{fit} [{}]", entry.scope));
+                        ui.label(
+                            RichText::new(format!("Wallpaper: {spec}{fit} [{}]", entry.scope))
+                                .size(13.0)
+                                .color(p.text),
+                        );
                     }
                     None => {
-                        ui.label(RichText::new("Wallpaper: none").weak());
+                        ui.label(RichText::new("Wallpaper: none").size(13.0).color(p.muted));
                     }
                 }
 
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Assign selected").clicked() {
+                    if theme::secondary_button(ui, p, "Assign selected").clicked() {
                         actions.push(Action::ApplySelection {
                             monitor: Some(id.clone()),
                         });
                     }
-                    if ui.button("Clear").clicked() {
+                    if theme::secondary_button(ui, p, "Clear").clicked() {
                         actions.push(Action::Clear {
                             monitor: Some(id.clone()),
                             all: false,
@@ -1195,6 +1566,7 @@ impl LweApp {
                     }
                 });
             });
+            ui.add_space(10.0);
         }
 
         if let Some(default_entry) = self
@@ -1202,221 +1574,281 @@ impl LweApp {
             .iter()
             .find(|entry| entry.monitor.is_none())
         {
-            ui.separator();
-            ui.label(RichText::new("Default assignment ([default])").strong());
-            match &default_entry.spec {
-                Some(spec) => {
-                    let fit = default_entry
-                        .fit
-                        .map(|fit| format!(" ({fit})"))
-                        .unwrap_or_default();
-                    ui.label(format!("{spec}{fit}"));
+            theme::card(ui, p, |ui| {
+                theme::section_title(ui, p, "Default assignment ([default])");
+                ui.add_space(6.0);
+                match &default_entry.spec {
+                    Some(spec) => {
+                        let fit = default_entry
+                            .fit
+                            .map(|fit| format!(" ({fit})"))
+                            .unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("{spec}{fit}"))
+                                .size(13.0)
+                                .color(p.text),
+                        );
+                    }
+                    None => {
+                        ui.label(RichText::new("none").size(13.0).color(p.muted));
+                    }
                 }
-                None => {
-                    ui.label(RichText::new("none").weak());
-                }
-            }
+            });
         }
     }
 
     fn ui_power_media(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.heading("Power & Media");
-        ui.label("Edits [general] and [media] in config.toml. Saving reloads the daemon.");
-        ui.add_space(8.0);
+        let p = self.palette;
+        theme::page_header(
+            ui,
+            p,
+            "Power & Media",
+            "Edits [general] and [media] in config.toml. Saving reloads the daemon.",
+        );
 
         if self.settings.is_none() {
-            ui.label(RichText::new("Loading config…").weak());
+            theme::card(ui, p, |ui| {
+                ui.label(RichText::new("Loading config…").color(p.muted));
+            });
             return;
         }
 
+        let config_path = self.config_path.clone();
         let Some(state) = self.settings.as_mut() else {
             return;
         };
         let current = &mut state.current;
-        ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("Power rules");
-            ui.checkbox(
-                &mut current.pause_on_fullscreen,
-                "Pause while a fullscreen app is active",
+
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Power rules");
+            ui.add_space(8.0);
+            theme::setting_row(
+                ui,
+                p,
+                "Pause in fullscreen",
+                "Pause while a fullscreen app is active.",
+                |ui| {
+                    theme::toggle(ui, p, &mut current.pause_on_fullscreen);
+                },
             );
-            ui.horizontal(|ui| {
-                ui.label("Pause on battery below:");
-                ui.add(
-                    egui::DragValue::new(&mut current.pause_on_battery_below)
-                        .range(0..=100u8)
-                        .suffix(" %"),
-                );
-            });
-            ui.label(RichText::new("0 disables the battery rule.").weak().small());
+            theme::divider(ui, p);
+            theme::setting_row(
+                ui,
+                p,
+                "Battery pause threshold",
+                "Pause on battery below this percentage. 0 disables the rule.",
+                |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut current.pause_on_battery_below)
+                            .range(0..=100u8)
+                            .suffix(" %"),
+                    );
+                },
+            );
+            theme::divider(ui, p);
+            theme::setting_row(
+                ui,
+                p,
+                "Crossfade",
+                "Fades between wallpapers and playlist items. 0 cuts.",
+                |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut current.crossfade_ms)
+                            .range(0..=lwe_core::config::MAX_CROSSFADE_MS)
+                            .speed(10)
+                            .suffix(" ms"),
+                    );
+                },
+            );
         });
 
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("Media");
-            ui.horizontal(|ui| {
-                ui.label("Max video height:");
-                ui.add(
-                    egui::DragValue::new(&mut current.max_height)
-                        .range(0..=lwe_core::config::MAX_MEDIA_HEIGHT)
-                        .speed(10)
-                        .suffix(" px"),
-                );
-            });
-            ui.label(
-                RichText::new("0 follows the monitor height (FR-2.9).")
-                    .weak()
-                    .small(),
+        ui.add_space(10.0);
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Media");
+            ui.add_space(8.0);
+            theme::setting_row(
+                ui,
+                p,
+                "Max video height",
+                "0 follows the monitor height (FR-2.9).",
+                |ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut current.max_height)
+                            .range(0..=lwe_core::config::MAX_MEDIA_HEIGHT)
+                            .speed(10)
+                            .suffix(" px"),
+                    );
+                },
             );
-            ui.horizontal(|ui| {
-                ui.label("Hardware decode:");
-                egui::ComboBox::from_id_salt("hw_decode")
-                    .selected_text(current.hw_decode.as_str())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut current.hw_decode, HwDecode::Auto, "auto");
-                        ui.selectable_value(&mut current.hw_decode, HwDecode::Off, "off");
-                    });
-            });
+            theme::divider(ui, p);
+            theme::setting_row(
+                ui,
+                p,
+                "Hardware decode",
+                "Prefer the GPU decoder when the codec supports it.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("hw_decode")
+                        .selected_text(current.hw_decode.as_str())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut current.hw_decode, HwDecode::Auto, "auto");
+                            ui.selectable_value(&mut current.hw_decode, HwDecode::Off, "off");
+                        });
+                },
+            );
         });
 
         let dirty = state.current != state.original;
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(dirty, egui::Button::new("Save & Reload"))
-                .clicked()
-            {
-                actions.push(Action::SaveSettings);
+        ui.add_space(10.0);
+        theme::card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                if theme::primary_button_enabled(ui, p, dirty, "Save & Reload").clicked() {
+                    actions.push(Action::SaveSettings);
+                }
+                ui.add_enabled_ui(dirty, |ui| {
+                    if theme::secondary_button(ui, p, "Revert").clicked() {
+                        state.current = state.original.clone();
+                    }
+                });
+                if theme::secondary_button(ui, p, "Open config file").clicked() {
+                    actions.push(Action::OpenConfig);
+                }
+                if theme::secondary_button(ui, p, "Open config folder").clicked() {
+                    actions.push(Action::OpenConfigFolder);
+                }
+                if theme::secondary_button(ui, p, "Reset config").clicked() {
+                    actions.push(Action::ResetConfig);
+                }
+            });
+            ui.add_space(6.0);
+            if dirty {
+                ui.label(
+                    RichText::new("Unsaved changes — not applied until you save.")
+                        .color(p.warning)
+                        .size(12.0),
+                );
+            } else {
+                ui.label(
+                    RichText::new("No unsaved changes.")
+                        .color(p.muted)
+                        .size(12.0),
+                );
             }
-            if ui.add_enabled(dirty, egui::Button::new("Revert")).clicked() {
-                state.current = state.original.clone();
-            }
-            if ui.button("Open config file").clicked() {
-                actions.push(Action::OpenConfig);
-            }
-            if ui.button("Open config folder").clicked() {
-                actions.push(Action::OpenConfigFolder);
+            if let Some(path) = &config_path {
+                ui.label(
+                    RichText::new(format!("Config: {}", path.display()))
+                        .color(p.muted)
+                        .size(12.0),
+                );
             }
         });
-        if dirty {
-            ui.label(
-                RichText::new("Unsaved changes — not applied until you save.")
-                    .color(Color32::from_rgb(0xdc, 0xb6, 0x4b))
-                    .small(),
-            );
-        } else {
-            ui.label(RichText::new("No unsaved changes.").weak().small());
-        }
-        if let Some(path) = &self.config_path {
-            ui.label(
-                RichText::new(format!("Config: {}", path.display()))
-                    .weak()
-                    .small(),
-            );
-        }
     }
 
     fn ui_status(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
-        ui.heading("Status");
-        ui.add_space(4.0);
+        let p = self.palette;
+        theme::page_header(ui, p, "Status", "Live view of the running lwed daemon.");
         if !self.online {
-            ui.colored_label(
-                Color32::from_rgb(0xe0, 0x6c, 0x6c),
-                "lwed is not running or not reachable.",
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Start lwed").clicked() {
-                    actions.push(Action::StartDaemon);
-                }
-                if ui.button("Retry").clicked() {
-                    actions.push(Action::Send(CallKind::Status, IpcCommand::Status));
-                }
+            theme::card(ui, p, |ui| {
+                ui.label(RichText::new("lwed is not running or not reachable.").color(p.danger));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, p, "Start lwed").clicked() {
+                        actions.push(Action::StartDaemon);
+                    }
+                    if theme::secondary_button(ui, p, "Retry").clicked() {
+                        actions.push(Action::Send(CallKind::Status, IpcCommand::Status));
+                    }
+                });
             });
             return;
         }
 
         let Some(status) = &self.status else {
-            ui.label("Waiting for status…");
+            theme::card(ui, p, |ui| {
+                ui.label(RichText::new("Waiting for status…").color(p.muted));
+            });
             return;
         };
 
-        egui::Grid::new("status_grid")
-            .num_columns(2)
-            .spacing([18.0, 6.0])
-            .show(ui, |ui| {
-                ui.strong("Version");
-                ui.label(format!("{} (protocol {})", status.version, status.protocol));
-                ui.end_row();
-
-                ui.strong("Backend");
-                ui.label(&status.backend);
-                ui.end_row();
-
-                ui.strong("Adapter");
-                ui.label(status.adapter.as_deref().unwrap_or("unknown"));
-                ui.end_row();
-
-                ui.strong("State");
-                ui.label(if status.paused { "paused" } else { "rendering" });
-                ui.end_row();
-
-                ui.strong("Uptime");
-                ui.label(format_uptime(status.uptime_secs));
-                ui.end_row();
-
-                ui.strong("Monitors");
-                ui.label(status.monitors.to_string());
-                ui.end_row();
-
-                ui.strong("Wallpapers");
-                ui.label(format!(
-                    "{} assigned, {} rendering",
-                    status.assignments, status.attached
-                ));
-                ui.end_row();
-
-                ui.strong("Frame drops");
-                ui.label(status.frame_drops.to_string());
-                ui.end_row();
-
-                ui.strong("GPU frame");
-                ui.label(match status.gpu_frame_ms {
-                    Some(ms) => format!(
-                        "{ms:.2} ms average, {:.2} ms worst",
-                        status.gpu_frame_max_ms.unwrap_or(ms)
-                    ),
-                    None => "unavailable (no GPU content or no timestamps)".to_owned(),
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Daemon");
+            ui.add_space(8.0);
+            egui::Grid::new("status_grid")
+                .num_columns(2)
+                .spacing([24.0, 8.0])
+                .show(ui, |ui| {
+                    stat_row(
+                        ui,
+                        p,
+                        "Version",
+                        &format!("{} (protocol {})", status.version, status.protocol),
+                    );
+                    stat_row(ui, p, "Backend", &status.backend);
+                    stat_row(
+                        ui,
+                        p,
+                        "Adapter",
+                        status.adapter.as_deref().unwrap_or("unknown"),
+                    );
+                    stat_row(
+                        ui,
+                        p,
+                        "State",
+                        if status.paused { "paused" } else { "rendering" },
+                    );
+                    stat_row(ui, p, "Uptime", &format_uptime(status.uptime_secs));
+                    stat_row(ui, p, "Monitors", &status.monitors.to_string());
+                    stat_row(
+                        ui,
+                        p,
+                        "Wallpapers",
+                        &format!(
+                            "{} assigned, {} rendering",
+                            status.assignments, status.attached
+                        ),
+                    );
+                    stat_row(ui, p, "Frame drops", &status.frame_drops.to_string());
+                    stat_row(
+                        ui,
+                        p,
+                        "GPU frame",
+                        &match status.gpu_frame_ms {
+                            Some(ms) => format!(
+                                "{ms:.2} ms average, {:.2} ms worst",
+                                status.gpu_frame_max_ms.unwrap_or(ms)
+                            ),
+                            None => "unavailable (no GPU content or no timestamps)".to_owned(),
+                        },
+                    );
+                    stat_row(
+                        ui,
+                        p,
+                        "Startup",
+                        &match status.startup_ms {
+                            Some(ms) => format!("{ms:.0} ms to first frame"),
+                            None => "no wallpaper shown yet".to_owned(),
+                        },
+                    );
+                    stat_row(ui, p, "Config", &status.config_path);
                 });
-                ui.end_row();
-
-                ui.strong("Startup");
-                ui.label(match status.startup_ms {
-                    Some(ms) => format!("{ms:.0} ms to first frame"),
-                    None => "no wallpaper shown yet".to_owned(),
-                });
-                ui.end_row();
-
-                ui.strong("Config");
-                ui.label(&status.config_path);
-                ui.end_row();
-            });
+        });
 
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if status.paused {
-                if ui.button("Resume").clicked() {
-                    actions.push(Action::Send(CallKind::Action, IpcCommand::Resume));
+        theme::card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                if status.paused {
+                    if theme::primary_button(ui, p, "Resume").clicked() {
+                        actions.push(Action::Send(CallKind::Action, IpcCommand::Resume));
+                    }
+                } else if theme::primary_button(ui, p, "Pause").clicked() {
+                    actions.push(Action::Send(CallKind::Action, IpcCommand::Pause));
                 }
-            } else if ui.button("Pause").clicked() {
-                actions.push(Action::Send(CallKind::Action, IpcCommand::Pause));
-            }
-            if ui.button("Reload config").clicked() {
-                actions.push(Action::Send(CallKind::Action, IpcCommand::Reload));
-            }
-            if ui.button("Refresh").clicked() {
-                actions.push(Action::Send(CallKind::Status, IpcCommand::Status));
-            }
+                if theme::secondary_button(ui, p, "Reload config").clicked() {
+                    actions.push(Action::Send(CallKind::Action, IpcCommand::Reload));
+                }
+                if theme::secondary_button(ui, p, "Refresh").clicked() {
+                    actions.push(Action::Send(CallKind::Status, IpcCommand::Status));
+                }
+            });
         });
     }
 
@@ -1429,31 +1861,41 @@ impl LweApp {
     }
 
     fn ui_delete_modal(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let p = self.palette;
         let Some(path) = self.pending_delete.clone() else {
             return;
         };
         let modal = egui::Modal::new(egui::Id::new("delete_file_modal")).show(ctx, |ui| {
             ui.set_max_width(480.0);
-            ui.heading("Delete wallpaper file?");
+            ui.label(
+                RichText::new("Delete wallpaper file?")
+                    .font(theme::semibold(20.0))
+                    .color(p.text),
+            );
             ui.add_space(6.0);
-            ui.label(RichText::new(path.display().to_string()).monospace());
+            ui.label(
+                RichText::new(path.display().to_string())
+                    .monospace()
+                    .size(12.0)
+                    .color(p.muted),
+            );
             ui.add_space(6.0);
-            ui.label("This permanently deletes the file from disk and cannot be undone.");
+            ui.label(
+                RichText::new("This permanently deletes the file from disk and cannot be undone.")
+                    .size(13.0)
+                    .color(p.text),
+            );
             ui.label(
                 RichText::new("Assignments pointing to this file will be cleared.")
-                    .weak()
-                    .small(),
+                    .size(12.0)
+                    .color(p.muted),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let delete = ui.add(
-                    egui::Button::new(RichText::new("Delete file").color(Color32::WHITE))
-                        .fill(Color32::from_rgb(0xb0, 0x2a, 0x2a)),
-                );
-                if delete.clicked() {
+                if theme::danger_button(ui, "Delete file").clicked() {
                     actions.push(Action::ConfirmDelete { path: path.clone() });
                 }
-                if ui.button("Cancel").clicked() {
+                if theme::secondary_button(ui, p, "Cancel").clicked() {
                     actions.push(Action::CancelDelete);
                 }
             });
@@ -1479,7 +1921,14 @@ impl App for LweApp {
         self.poll_folder_pick();
         self.poll_scan(ctx);
         self.handle_close_request(ctx);
+        if self.hidden {
+            // eframe force-shows the window after its first painted frame, so
+            // re-assert the hidden state on every hidden frame (notably for a
+            // `--minimized` start).
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.refresh_if_due();
+        self.sync_tray_menu();
 
         if self
             .notice
@@ -1494,71 +1943,88 @@ impl App for LweApp {
 
         // While hidden in the tray only the timers above need to run.
         if !self.hidden {
-            self.ui_top_bar(ctx, &mut actions);
+            let p = self.palette;
+            self.ui_sidebar(ctx, &mut actions);
             self.ui_bottom_bar(ctx);
-            CentralPanel::default().show(ctx, |ui| match self.tab {
-                Tab::Library => self.ui_library(ui, &mut actions),
-                Tab::Monitors => self.ui_monitors(ui, &mut actions),
-                Tab::PowerMedia => self.ui_power_media(ui, &mut actions),
-                Tab::Status => self.ui_status(ui, &mut actions),
-            });
+            let tab = self.tab;
+            // Fade and slide the page in after switching tabs.
+            let page_t = theme::ease_out(
+                (self.page_switched_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0),
+            );
+            if page_t < 1.0 {
+                ctx.request_repaint();
+            }
+            CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.window_bg)
+                        .inner_margin(egui::Margin::symmetric(28, 18)),
+                )
+                .show(ctx, |ui| {
+                    ui.multiply_opacity(page_t);
+                    ui.add_space((1.0 - page_t) * 12.0);
+                    match tab {
+                        Tab::Library => self.ui_library(ui, &mut actions),
+                        Tab::Monitors => {
+                            ScrollArea::vertical()
+                                .auto_shrink([false; 2])
+                                .show(ui, |ui| self.ui_monitors(ui, &mut actions));
+                        }
+                        Tab::PowerMedia => {
+                            ScrollArea::vertical()
+                                .auto_shrink([false; 2])
+                                .show(ui, |ui| self.ui_power_media(ui, &mut actions));
+                        }
+                        Tab::Status => {
+                            ScrollArea::vertical()
+                                .auto_shrink([false; 2])
+                                .show(ui, |ui| self.ui_status(ui, &mut actions));
+                        }
+                    }
+                });
             self.ui_delete_modal(ctx, &mut actions);
         }
 
         for action in actions {
-            self.execute(action);
+            self.execute(ctx, action);
         }
 
-        ctx.request_repaint_after(Duration::from_millis(200));
-    }
-}
-
-impl TrayMenuIds {
-    fn placeholder() -> Self {
-        Self {
-            show: MenuId::new("lwe-show"),
-            pause: MenuId::new("lwe-pause"),
-            resume: MenuId::new("lwe-resume"),
-            open_config: MenuId::new("lwe-open-config"),
-            open_folder: MenuId::new("lwe-open-folder"),
-            exit: MenuId::new("lwe-exit"),
+        if self.hidden {
+            // Request an immediate follow-up frame so a `--minimized` start
+            // hides again right after eframe's first frame; while genuinely
+            // hidden this request waits until the wake thread posts WM_PAINT.
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 }
 
-/// Build the tray icon and menu. Returns `None` when the platform refuses a
-/// tray icon (the settings window still works).
-fn build_tray() -> Option<(TrayIcon, TrayMenuIds)> {
+impl Drop for LweApp {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Build the tray icon and attach the menu described by `items`. Returns
+/// `None` when the platform refuses a tray icon (the settings window still
+/// works).
+fn build_tray(items: &TrayMenu) -> Option<TrayIcon> {
     let menu = Menu::new();
-    let show = MenuItem::new("Show window", true, None);
-    let pause = MenuItem::new("Pause", true, None);
-    let resume = MenuItem::new("Resume", true, None);
-    let open_config = MenuItem::new("Open config", true, None);
-    let open_folder = MenuItem::new("Open config folder", true, None);
-    let exit = MenuItem::new("Exit", true, None);
-
-    let ids = TrayMenuIds {
-        show: show.id().clone(),
-        pause: pause.id().clone(),
-        resume: resume.id().clone(),
-        open_config: open_config.id().clone(),
-        open_folder: open_folder.id().clone(),
-        exit: exit.id().clone(),
-    };
-
     let appended = (|| -> Result<(), ()> {
-        menu.append(&show).map_err(|_| ())?;
+        menu.append(&items.show).map_err(|_| ())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|_| ())?;
-        menu.append(&pause).map_err(|_| ())?;
-        menu.append(&resume).map_err(|_| ())?;
+        menu.append(&items.status).map_err(|_| ())?;
+        menu.append(&items.pause).map_err(|_| ())?;
+        menu.append(&items.resume).map_err(|_| ())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|_| ())?;
-        menu.append(&open_config).map_err(|_| ())?;
-        menu.append(&open_folder).map_err(|_| ())?;
+        menu.append(&items.open_config).map_err(|_| ())?;
+        menu.append(&items.open_folder).map_err(|_| ())?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|_| ())?;
-        menu.append(&exit).map_err(|_| ())?;
+        menu.append(&items.exit).map_err(|_| ())?;
         Ok(())
     })();
     if appended.is_err() {
@@ -1583,11 +2049,12 @@ fn build_tray() -> Option<(TrayIcon, TrayMenuIds)> {
 
     match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("LWEngine")
         .with_icon(icon)
         .build()
     {
-        Ok(tray) => Some((tray, ids)),
+        Ok(tray) => Some(tray),
         Err(error) => {
             eprintln!("lwe-gui: cannot create the tray icon: {error}");
             None
@@ -1624,12 +2091,20 @@ fn fit_into(size: Vec2, bound: Vec2) -> Vec2 {
 }
 
 /// Shorten a file name for the tile caption.
+#[allow(dead_code)]
 fn truncate_name(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         return name.to_owned();
     }
     let kept: String = name.chars().take(max_chars.saturating_sub(1)).collect();
     format!("{kept}…")
+}
+
+/// One label/value row inside a status `Grid`.
+fn stat_row(ui: &mut Ui, palette: Palette, label: &str, value: &str) {
+    ui.label(RichText::new(label).size(13.0).color(palette.muted));
+    ui.label(RichText::new(value).size(13.0).color(palette.text));
+    ui.end_row();
 }
 
 fn format_uptime(seconds: u64) -> String {
@@ -1698,6 +2173,130 @@ fn assignment_clear_targets(entries: &[AssignmentEntry], path: &Path) -> Vec<Opt
     targets
 }
 
+/// Native window handle of the eframe viewport, used to wake the event loop
+/// while the window is hidden in the tray.
+#[cfg(windows)]
+fn creation_window_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match cc.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
+#[cfg(not(windows))]
+fn creation_window_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
+    0
+}
+
+/// Forward tray events into the app and wake the hidden window for each one.
+///
+/// The global tray handlers run on the UI thread, so we can post the wake
+/// message before eframe goes back to waiting for the next frame.
+fn install_tray_handlers(hwnd: isize) -> Receiver<TrayEvent> {
+    let (sender, receiver) = mpsc::channel();
+    let menu_sender = sender.clone();
+    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+        let _ = menu_sender.send(TrayEvent::Menu(event));
+        wake_window(hwnd);
+    }));
+    let icon_sender = sender;
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        let _ = icon_sender.send(TrayEvent::Icon(event));
+        wake_window(hwnd);
+    }));
+    receiver
+}
+
+/// Keep the hidden window ticking so IPC replies, the hidden status refresh,
+/// and tray menu state still run while the settings window is in the tray.
+fn spawn_hidden_wake_thread(hwnd: isize, hidden: Arc<AtomicBool>, shutdown: Arc<AtomicBool>) {
+    if hwnd == 0 {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("lwe-gui-tray-wake".to_owned())
+        .spawn(move || {
+            let mut waited = Duration::ZERO;
+            while !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(WAKE_POLL_STEP);
+                waited += WAKE_POLL_STEP;
+                if waited >= HIDDEN_WAKE_INTERVAL {
+                    waited = Duration::ZERO;
+                    if hidden.load(Ordering::Relaxed) {
+                        wake_window(hwnd);
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("lwe-gui: cannot start the tray wake thread: {error}");
+    }
+}
+
+/// Nudge eframe to run another frame while the window is hidden.
+///
+/// Hidden Win32 windows do not receive the `WM_PAINT` that `request_redraw`
+/// asks for, so without this wake tray actions would stay queued until the
+/// window is shown again.
+fn wake_window(hwnd: isize) {
+    #[cfg(windows)]
+    if hwnd != 0 {
+        let _ = lwe_platform::win32::gui::wake_hidden_window(hwnd);
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd;
+}
+
+/// Whether a tray icon event should bring the settings window forward.
+fn tray_icon_shows_window(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        }
+    )
+}
+
+/// Tray menu status line and whether Pause/Resume are actionable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayMenuState {
+    status: &'static str,
+    can_pause: bool,
+    can_resume: bool,
+}
+
+fn tray_menu_state(online: bool, paused: bool) -> TrayMenuState {
+    if !online {
+        TrayMenuState {
+            status: "lwed offline",
+            can_pause: false,
+            can_resume: false,
+        }
+    } else if paused {
+        TrayMenuState {
+            status: "Wallpaper paused",
+            can_pause: false,
+            can_resume: true,
+        }
+    } else {
+        TrayMenuState {
+            status: "Wallpaper running",
+            can_pause: true,
+            can_resume: false,
+        }
+    }
+}
+
+fn choose_config_path(known: Option<PathBuf>, default: Option<PathBuf>) -> Option<PathBuf> {
+    known.or(default)
+}
+
 /// Build a wallpaper spec from a media file path.
 fn spec_for_path(path: &Path) -> Result<WallpaperSpec, String> {
     let kind = MediaKind::of_path(path).ok_or_else(|| {
@@ -1709,6 +2308,7 @@ fn spec_for_path(path: &Path) -> Result<WallpaperSpec, String> {
     let source = match kind {
         MediaKind::Image => WallpaperSource::Image,
         MediaKind::Video => WallpaperSource::Video,
+        MediaKind::Package => WallpaperSource::Package,
     };
     WallpaperSpec::new(source, path.to_string_lossy()).map_err(|error| error.to_string())
 }
@@ -1718,6 +2318,7 @@ fn spec_for_item(item: &MediaItem) -> String {
     let prefix = match item.kind {
         MediaKind::Image => WallpaperSource::Image,
         MediaKind::Video => WallpaperSource::Video,
+        MediaKind::Package => WallpaperSource::Package,
     };
     format!("{}:{}", prefix.prefix(), item.path.display())
 }
@@ -1911,5 +2512,88 @@ mod tests {
         assert!(pixels.iter().all(|pixel| pixel[3] == 255));
         assert!(pixels.iter().any(|pixel| pixel[0] == 255));
         assert!(pixels.iter().any(|pixel| pixel[0] == 0));
+    }
+
+    fn tray_click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: tray_icon::TrayIconId::new("test"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button,
+            button_state,
+        }
+    }
+
+    #[test]
+    fn tray_icon_left_click_or_double_click_shows_window() {
+        assert!(tray_icon_shows_window(&tray_click(
+            MouseButton::Left,
+            MouseButtonState::Up
+        )));
+        assert!(!tray_icon_shows_window(&tray_click(
+            MouseButton::Left,
+            MouseButtonState::Down
+        )));
+        assert!(!tray_icon_shows_window(&tray_click(
+            MouseButton::Right,
+            MouseButtonState::Up
+        )));
+        let left_double = TrayIconEvent::DoubleClick {
+            id: tray_icon::TrayIconId::new("test"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Left,
+        };
+        assert!(tray_icon_shows_window(&left_double));
+        let right_double = TrayIconEvent::DoubleClick {
+            id: tray_icon::TrayIconId::new("test"),
+            position: tray_icon::dpi::PhysicalPosition::new(0.0, 0.0),
+            rect: tray_icon::Rect::default(),
+            button: MouseButton::Right,
+        };
+        assert!(!tray_icon_shows_window(&right_double));
+    }
+
+    #[test]
+    fn tray_menu_tracks_daemon_state() {
+        assert_eq!(
+            tray_menu_state(false, false),
+            TrayMenuState {
+                status: "lwed offline",
+                can_pause: false,
+                can_resume: false,
+            }
+        );
+        assert_eq!(
+            tray_menu_state(true, false),
+            TrayMenuState {
+                status: "Wallpaper running",
+                can_pause: true,
+                can_resume: false,
+            }
+        );
+        assert_eq!(
+            tray_menu_state(true, true),
+            TrayMenuState {
+                status: "Wallpaper paused",
+                can_pause: false,
+                can_resume: true,
+            }
+        );
+    }
+
+    #[test]
+    fn tray_config_actions_fall_back_to_the_default_path() {
+        let known = PathBuf::from("C:/custom/config.toml");
+        let default = PathBuf::from("C:/default/config.toml");
+        assert_eq!(
+            choose_config_path(Some(known.clone()), Some(default.clone())),
+            Some(known)
+        );
+        assert_eq!(
+            choose_config_path(None, Some(default.clone())),
+            Some(default)
+        );
+        assert_eq!(choose_config_path(None, None), None);
     }
 }

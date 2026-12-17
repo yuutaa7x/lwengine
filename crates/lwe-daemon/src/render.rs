@@ -12,7 +12,7 @@
 //! Win32 windows are thread-affine, so the backend is created inside this
 //! thread and never leaves it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use lwe_core::assignment;
-use lwe_core::config::{Config, Fit, HwDecode, WallpaperSource, WallpaperSpec};
+use lwe_core::config::{Config, Fit, HwDecode, PlaylistOrder, WallpaperSource, WallpaperSpec};
 use lwe_core::monitor::MonitorId;
 use lwe_core::policy::{self, PauseReason, PlaybackState, PowerPolicy};
 use lwe_core::resolve::resolve_locator;
@@ -59,6 +59,8 @@ pub struct LoadJob {
     pub fit: Fit,
     pub library: Vec<PathBuf>,
     pub config_dir: PathBuf,
+    /// Cache directory used to extract `.lwe` packages (FR-2.5).
+    pub cache_dir: PathBuf,
     /// Effective `[media] max_height` for this monitor (FR-2.9).
     pub max_height: u32,
     /// Whether the GPU decoder may be used for this load.
@@ -222,6 +224,41 @@ fn load(job: &LoadJob) -> Result<Loaded, String> {
             let info =
                 video::probe(&path, job.max_height, hw).map_err(|error| error.to_string())?;
             Ok(Loaded::Video { path, info })
+        }
+        WallpaperSource::Package => {
+            let path = resolve_locator(&job.spec, &job.library, &job.config_dir)
+                .map_err(|error| error.to_string())?;
+            let package = lwe_media::package::extract(&path, &job.cache_dir)
+                .map_err(|error| error.to_string())?;
+            let entry = package.entry;
+            match package.manifest.kind {
+                lwe_media::package::PackageKind::Shader => {
+                    let source = std::fs::read_to_string(&entry)
+                        .map_err(|error| format!("reading {}: {error}", entry.display()))?;
+                    Ok(Loaded::Shader {
+                        source,
+                        path: Some(entry),
+                    })
+                }
+                lwe_media::package::PackageKind::Image => {
+                    let frame = load_image_capped(&entry, job.max_height)
+                        .map_err(|error| error.to_string())?;
+                    Ok(Loaded::Image {
+                        width: frame.width,
+                        height: frame.height,
+                        rgba: frame.rgba,
+                    })
+                }
+                lwe_media::package::PackageKind::Video => {
+                    let hw = match job.hw_decode {
+                        HwDecode::Auto => HwAccel::Auto,
+                        HwDecode::Off => HwAccel::Off,
+                    };
+                    let info = video::probe(&entry, job.max_height, hw)
+                        .map_err(|error| error.to_string())?;
+                    Ok(Loaded::Video { path: entry, info })
+                }
+            }
         }
     }
 }
@@ -549,9 +586,8 @@ pub fn run(
         .unwrap_or_else(|| PathBuf::from("."));
     // Falls back to the config directory when the cache directory cannot be
     // resolved, so a still image still gets a usable file.
-    let wallpaper_file = lwe_core::paths::cache_dir()
-        .unwrap_or_else(|_| config_dir.clone())
-        .join(WALLPAPER_FILE);
+    let cache_dir = lwe_core::paths::cache_dir().unwrap_or_else(|_| config_dir.clone());
+    let wallpaper_file = cache_dir.join(WALLPAPER_FILE);
 
     let backend = lwe_platform::detect().map_err(|error| error.to_string())?;
     tracing::info!(backend = backend.name(), "render backend ready");
@@ -562,6 +598,7 @@ pub fn run(
         renderer: Renderer::new(&[]).map_err(|error| error.to_string())?,
         config,
         config_dir,
+        cache_dir,
         wallpaper_file,
         commands,
         loads,
@@ -569,7 +606,9 @@ pub fn run(
         attached: BTreeMap::new(),
         frame_drops: 0,
         cache: HashMap::new(),
+        pending_still: HashSet::new(),
         videos: HashMap::new(),
+        playlists: HashMap::new(),
         shader_files: HashMap::new(),
         paused: false,
         manual_pause: false,
@@ -590,8 +629,12 @@ pub fn run(
         waker,
     };
 
-    #[cfg(windows)]
-    state.adopt_stale_backup();
+    state
+        .renderer
+        .set_crossfade(Duration::from_millis(u64::from(
+            state.config.general.crossfade_ms,
+        )));
+
     state.attach_pending();
     state.publish();
     state.reload_assignments();
@@ -624,7 +667,9 @@ pub fn run(
         // blocks the decode worker on the full channel, which stops decoding.
         if !state.paused {
             state.tick_videos();
+            state.tick_playlists();
             state.renderer.render_all();
+            state.finish_still_transitions();
             if state.renderer.presented_frames() > 0 {
                 // The first frame the GPU put on a surface is the video and
                 // shader equivalent of handing an image to the desktop (NFR-5).
@@ -698,6 +743,7 @@ struct State {
     renderer: Renderer,
     config: Config,
     config_dir: PathBuf,
+    cache_dir: PathBuf,
     /// Where still images are prepared for the OS desktop wallpaper.
     wallpaper_file: PathBuf,
     commands: Arc<Mutex<Receiver<Command>>>,
@@ -707,10 +753,14 @@ struct State {
     /// Decoded frames discarded by the drop-oldest policy.
     frame_drops: u64,
     cache: HashMap<MonitorId, Cached>,
+    /// Monitors whose still-image crossfade is still on the GPU and must be
+    /// handed to the OS desktop wallpaper when the fade finishes.
+    pending_still: HashSet<MonitorId>,
     /// Loads sent to the loader but not applied or failed yet. Keeps the
     /// desktop wallpaper from being repainted just before our own paint.
     pending_loads: usize,
     videos: HashMap<MonitorId, VideoPlayback>,
+    playlists: HashMap<MonitorId, PlaylistProgress>,
     shader_files: HashMap<MonitorId, (PathBuf, SystemTime)>,
     /// Effective pause state (manual or power rule).
     paused: bool,
@@ -745,6 +795,47 @@ struct Cached {
     spec: WallpaperSpec,
     fit: Fit,
     loaded: Arc<Loaded>,
+    /// True once this still image was handed to the OS desktop wallpaper.
+    painted: bool,
+}
+
+/// Where a monitor is in its playlist (FR-1.5).
+struct PlaylistProgress {
+    /// Snapshot used to detect config edits that must restart the cycle.
+    entries: Vec<WallpaperSpec>,
+    interval: Duration,
+    order: PlaylistOrder,
+    current: usize,
+    next_at: Instant,
+    rng: u64,
+}
+
+fn effective_entry<'a>(
+    config: &'a Config,
+    monitor: &MonitorId,
+) -> Option<&'a lwe_core::config::MonitorConfig> {
+    config
+        .monitors
+        .get(monitor.as_str())
+        .or(config.default.as_ref())
+}
+
+fn seed_rng() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        | 1
+}
+
+fn xorshift(mut value: u64) -> u64 {
+    if value == 0 {
+        value = 0x9E37_79B9_7F4A_7C15;
+    }
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    value
 }
 
 impl State {
@@ -774,6 +865,9 @@ impl State {
         match command {
             Command::Config(config) => {
                 self.config = *config;
+                self.renderer.set_crossfade(Duration::from_millis(u64::from(
+                    self.config.general.crossfade_ms,
+                )));
                 self.reload_assignments();
                 self.refresh_policy();
             }
@@ -785,10 +879,59 @@ impl State {
             } => {
                 let loaded = Arc::new(loaded);
                 let applied = targets.len();
+                let crossfade_ms = self.config.general.crossfade_ms;
+                let native_video = self.backend.capabilities().native_video_presenter;
+                let new_is_video = matches!(loaded.as_ref(), Loaded::Video { .. });
                 for monitor in targets {
+                    self.pending_still.remove(&monitor);
+                    let handle = self.attached.get(&monitor).copied();
                     // Any new content replaces a running video.
-                    self.videos.remove(&monitor);
-                    self.release_video_presenter_for(&monitor);
+                    let was_video = self.videos.remove(&monitor).is_some();
+                    if was_video && new_is_video && native_video {
+                        // Keep the native swapchain so the presenter can fade
+                        // its last frame into the next video (FR-1.6).
+                        if crossfade_ms > 0
+                            && let Some(handle) = handle
+                        {
+                            self.backend.begin_video_crossfade(handle, crossfade_ms);
+                        }
+                    } else {
+                        self.release_video_presenter_for(&monitor);
+                    }
+                    if let Some(handle) = handle {
+                        if new_is_video && native_video {
+                            // The native presenter owns the window now; stop
+                            // any GPU content from drawing over it.
+                            self.renderer.clear(handle.0);
+                        } else {
+                            // A still image shown by the OS has no GPU content
+                            // to fade from. Upload the previous image first so
+                            // image→image and image→shader/video can fade
+                            // (FR-1.6).
+                            if crossfade_ms > 0 && !self.renderer.has_content(handle.0) {
+                                let previous = self.cache.get(&monitor).and_then(|cached| {
+                                    match cached.loaded.as_ref() {
+                                        Loaded::Image {
+                                            width,
+                                            height,
+                                            rgba,
+                                        } if !rgba.is_empty() => {
+                                            Some(((*width, *height), rgba.clone(), cached.fit))
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                                if let Some((size, rgba, fit)) = previous
+                                    && self.ensure_gpu_target(&monitor, handle)
+                                {
+                                    let _ = self.renderer.set_image(handle.0, size, &rgba, fit);
+                                }
+                            }
+                            // GPU content fades in from whatever is on screen
+                            // when the renderer supports it (FR-1.6).
+                            self.renderer.begin_transition(handle.0);
+                        }
+                    }
                     if let Loaded::Video { path, info } = loaded.as_ref() {
                         // Zero-copy decode needs our device, so bring the GPU up
                         // before the worker opens the decoder. A native D3D11
@@ -843,6 +986,7 @@ impl State {
                             spec: spec.clone(),
                             fit,
                             loaded: Arc::clone(&loaded),
+                            painted: false,
                         },
                     );
                     self.upload(&monitor);
@@ -886,9 +1030,54 @@ impl State {
         self.cache.retain(|monitor, _| connected.contains(monitor));
         self.shader_files
             .retain(|monitor, _| connected.contains(monitor));
+        self.playlists
+            .retain(|monitor, _| connected.contains(monitor));
 
         for monitor in monitors {
-            let Some(assignment) = assignment::resolve(&self.config, &monitor.id) else {
+            let playlist_entry = effective_entry(&self.config, &monitor.id)
+                .filter(|entry| !entry.playlist.is_empty())
+                .map(|entry| {
+                    (
+                        entry.playlist.clone(),
+                        Duration::from_secs(entry.playlist_interval_secs.max(1)),
+                        entry.playlist_order,
+                        entry.fit.unwrap_or_default(),
+                    )
+                });
+            let assignment = if let Some((playlist, interval, order, fit)) = playlist_entry {
+                let now = Instant::now();
+                let progress =
+                    self.playlists
+                        .entry(monitor.id.clone())
+                        .or_insert_with(|| PlaylistProgress {
+                            entries: playlist.clone(),
+                            interval,
+                            order,
+                            current: 0,
+                            next_at: now + interval,
+                            rng: seed_rng(),
+                        });
+                if progress.entries != playlist
+                    || progress.interval != interval
+                    || progress.order != order
+                {
+                    progress.entries = playlist.clone();
+                    progress.interval = interval;
+                    progress.order = order;
+                    progress.current = 0;
+                    progress.next_at = now + interval;
+                }
+                let index = progress.current % playlist.len();
+                Some(assignment::Assignment {
+                    spec: playlist[index].clone(),
+                    fit,
+                })
+            } else {
+                self.playlists.remove(&monitor.id);
+                assignment::resolve(&self.config, &monitor.id)
+            };
+
+            let Some(assignment) = assignment else {
                 // Explicit opt-out or nothing configured: stop showing content.
                 if self.cache.remove(&monitor.id).is_some() {
                     if let Some(handle) = self.attached.get(&monitor.id) {
@@ -896,6 +1085,7 @@ impl State {
                     }
                     self.shader_files.remove(&monitor.id);
                 }
+                self.pending_still.remove(&monitor.id);
                 self.videos.remove(&monitor.id);
                 self.release_video_presenter_for(&monitor.id);
                 continue;
@@ -914,6 +1104,7 @@ impl State {
                 fit: assignment.fit,
                 library: self.config.general.library.clone(),
                 config_dir: self.config_dir.clone(),
+                cache_dir: self.cache_dir.clone(),
                 max_height: media_cap(&self.config, &monitor),
                 hw_decode: self.config.media.hw_decode,
             };
@@ -925,6 +1116,74 @@ impl State {
         }
         self.release_gpu_if_unused();
         self.release_desktop_wallpaper();
+    }
+
+    /// Advance every playlist whose interval has elapsed (FR-1.5).
+    fn tick_playlists(&mut self) {
+        let now = Instant::now();
+        let due: Vec<MonitorId> = self
+            .playlists
+            .iter()
+            .filter(|(_, progress)| now >= progress.next_at)
+            .map(|(monitor, _)| monitor.clone())
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let monitors = self.backend.monitors().unwrap_or_default();
+        for monitor in due {
+            let Some(entry) = effective_entry(&self.config, &monitor) else {
+                continue;
+            };
+            let playlist = entry.playlist.clone();
+            if playlist.is_empty() {
+                continue;
+            }
+            let fit = entry.fit.unwrap_or_default();
+            let next_index = match self.playlists.get_mut(&monitor) {
+                Some(progress) => {
+                    let len = playlist.len();
+                    let next = match progress.order {
+                        PlaylistOrder::Sequential => (progress.current + 1) % len,
+                        PlaylistOrder::Shuffle => {
+                            if len <= 1 {
+                                0
+                            } else {
+                                progress.rng = xorshift(progress.rng);
+                                let offset = (progress.rng as usize % (len - 1)) + 1;
+                                (progress.current + offset) % len
+                            }
+                        }
+                    };
+                    progress.current = next;
+                    progress.next_at = now + progress.interval;
+                    next
+                }
+                None => continue,
+            };
+            let spec = playlist[next_index % playlist.len()].clone();
+            let max_height = monitors
+                .iter()
+                .find(|info| info.id == monitor)
+                .map(|info| media_cap(&self.config, info))
+                .unwrap_or(self.config.media.max_height);
+            tracing::info!(monitor = %monitor, wallpaper = %spec, "playlist advancing");
+            let job = LoadJob {
+                targets: vec![monitor.clone()],
+                spec,
+                fit,
+                library: self.config.general.library.clone(),
+                config_dir: self.config_dir.clone(),
+                cache_dir: self.cache_dir.clone(),
+                max_height,
+                hw_decode: self.config.media.hw_decode,
+            };
+            if self.loads.send(job).is_err() {
+                tracing::warn!("loader thread stopped; cannot advance playlists");
+                return;
+            }
+            self.pending_loads += 1;
+        }
     }
 
     fn poll_platform(&mut self) {
@@ -951,7 +1210,9 @@ impl State {
                         let _ = self.backend.destroy_surface(handle);
                     }
                     self.cache.remove(&monitor);
+                    self.pending_still.remove(&monitor);
                     self.videos.remove(&monitor);
+                    self.playlists.remove(&monitor);
                     self.shader_files.remove(&monitor);
                     self.release_gpu_if_unused();
                 }
@@ -1135,13 +1396,6 @@ impl State {
         }
     }
 
-    #[cfg(windows)]
-    fn adopt_stale_backup(&mut self) {
-        if let Some(backup) = lwe_platform::win32::wallpaper_backup_file() {
-            self.backend.restore_desktop_wallpaper_on_exit(Some(backup));
-        }
-    }
-
     /// Show a still image without a GPU device.
     ///
     /// The image is handed to the OS desktop when the backend has a wallpaper
@@ -1156,24 +1410,36 @@ impl State {
         rgba: &[u8],
         fit: Fit,
     ) {
-        self.renderer.detach(handle.0);
         if rgba.is_empty() && self.backend.has_painted_this_session() {
+            self.renderer.detach(handle.0);
+            self.release_gpu_if_unused();
+            return;
+        }
+        // While a crossfade is running the still image stays on the GPU so the
+        // blend can draw it (FR-1.6). Once the fade ends it goes back to the OS.
+        if self.renderer.transition_active(handle.0) && self.ensure_gpu_target(monitor, handle) {
+            if let Err(error) = self.renderer.set_image(handle.0, size, rgba, fit) {
+                tracing::warn!(monitor = %monitor, %error, "failed to apply wallpaper");
+            } else if self.backend.capabilities().desktop_wallpaper {
+                self.pending_still.insert(monitor.clone());
+            }
+            self.release_gpu_if_unused();
+            return;
+        }
+        // Same still image already handed to the OS (shell restart, reload).
+        if self.cache.get(monitor).is_some_and(|cached| cached.painted) {
+            self.renderer.detach(handle.0);
             self.release_gpu_if_unused();
             return;
         }
         if self.show_as_desktop_wallpaper(size, rgba) {
+            // The OS desktop owns the still image; drop any GPU target.
+            self.renderer.detach(handle.0);
+            if let Some(cached) = self.cache.get_mut(monitor) {
+                cached.painted = true;
+            }
             self.note_first_frame();
             self.release_gpu_if_unused();
-            // The OS now owns the encoded wallpaper file; drop the decoded
-            // RGBA buffer from `cache` so 1080p/4K still images don't keep
-            // 8-33 MB of pixel data on the heap.
-            if let Some(cached) = self.cache.get_mut(monitor) {
-                cached.loaded = Arc::new(Loaded::Image {
-                    width: size.0,
-                    height: size.1,
-                    rgba: Vec::new(),
-                });
-            }
             return;
         }
         if self.ensure_gpu_target(monitor, handle) {
@@ -1182,6 +1448,46 @@ impl State {
             }
         }
         self.release_gpu_if_unused();
+    }
+
+    /// Hand still images to the OS once their crossfade finished (FR-1.6).
+    fn finish_still_transitions(&mut self) {
+        if self.pending_still.is_empty() {
+            return;
+        }
+        let monitors: Vec<MonitorId> = self.pending_still.iter().cloned().collect();
+        for monitor in monitors {
+            let Some(handle) = self.attached.get(&monitor).copied() else {
+                self.pending_still.remove(&monitor);
+                continue;
+            };
+            if self.renderer.is_fading(handle.0) {
+                continue;
+            }
+            self.pending_still.remove(&monitor);
+            let Some(cached) = self.cache.get(&monitor) else {
+                continue;
+            };
+            let loaded = Arc::clone(&cached.loaded);
+            let Loaded::Image {
+                width,
+                height,
+                rgba,
+            } = loaded.as_ref()
+            else {
+                continue;
+            };
+            if rgba.is_empty() || !self.show_as_desktop_wallpaper((*width, *height), rgba) {
+                // Keep the GPU image if the OS wallpaper call fails.
+                continue;
+            }
+            self.renderer.detach(handle.0);
+            if let Some(cached) = self.cache.get_mut(&monitor) {
+                cached.painted = true;
+            }
+            self.note_first_frame();
+            self.release_gpu_if_unused();
+        }
     }
 
     /// Write the still image to the cache and let the OS paint the desktop.
@@ -1383,6 +1689,7 @@ impl State {
         self.pause_reason = reason;
         tracing::info!(paused, ?reason, "rendering state changed");
         if paused {
+            self.pending_still.clear();
             for monitor in self.attached.keys().cloned().collect::<Vec<_>>() {
                 self.release_video_presenter_for(&monitor);
             }
@@ -1458,6 +1765,7 @@ impl State {
                 fit: cached.fit,
                 library: self.config.general.library.clone(),
                 config_dir: self.config_dir.clone(),
+                cache_dir: self.cache_dir.clone(),
                 // Hot reload only re-reads shader files; the cap is irrelevant.
                 max_height: self.config.media.max_height,
                 hw_decode: self.config.media.hw_decode,

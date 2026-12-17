@@ -14,6 +14,7 @@
 //! checks the parent chain periodically and reports [`DisplayEvent::ShellRestarted`]
 //! so the daemon can rebuild surfaces instead of leaking dead ones.
 
+pub mod gui;
 mod video;
 
 use std::collections::HashMap;
@@ -186,10 +187,9 @@ pub struct Win32Backend {
     class_registered: bool,
     last_shell_probe: Instant,
     shell_probe_paused_until: Option<Instant>,
-    /// Wallpaper to put back when still images stop being shown.
+    /// Wallpaper that was active before this run painted a still image.
     previous_wallpaper: Option<PathBuf>,
-    /// True after this session handed a new wallpaper to the OS, so the stale
-    /// backup file is not rewritten on shutdown.
+    /// True after this session handed a new wallpaper to the OS.
     has_painted_this_session: bool,
     /// Power-setting notification for the display state (one per backend).
     display_notify: Option<HPOWERNOTIFY>,
@@ -215,10 +215,10 @@ impl Win32Backend {
             class_registered: false,
             last_shell_probe: Instant::now(),
             shell_probe_paused_until: None,
-            // Keep the stale backup path so each start can decide whether to
-            // restore it, rather than repainting the user's wallpaper before
-            // ours on every start.
-            previous_wallpaper: stale_wallpaper(),
+            // Capture the wallpaper in use right now, on every start. A path
+            // cached by an earlier run is never reused: the user may have
+            // changed the desktop wallpaper while the daemon was not running.
+            previous_wallpaper: current_wallpaper().filter(|path| !path.as_os_str().is_empty()),
             has_painted_this_session: false,
             display_notify: None,
             video_presenter: video::Win32VideoPresenter::new(),
@@ -507,6 +507,7 @@ impl DisplayBackend for Win32Backend {
             shell_restart_events: true,
             session_events: true,
             fullscreen_detection: true,
+            desktop_wallpaper: true,
             ..BackendCapabilities::default()
         }
     }
@@ -570,9 +571,8 @@ impl DisplayBackend for Win32Backend {
     /// stays invisible there. Letting Explorer paint the still image keeps the
     /// daemon free of a GPU device and its driver memory.
     fn set_desktop_wallpaper(&mut self, image: &Path) -> Result<bool, PlatformError> {
-        // Adopt any stale wallpaper from a previous run as what we restore when
-        // this run ends, so a start that shows a still image never repaints the
-        // user's wallpaper and then immediately replaces it (NFR-5).
+        // Normally captured at startup; fall back to the current wallpaper if
+        // the shell reported none then.
         if self.previous_wallpaper.is_none() {
             self.previous_wallpaper =
                 current_wallpaper().filter(|path| !path.as_os_str().is_empty());
@@ -583,23 +583,17 @@ impl DisplayBackend for Win32Backend {
     }
 
     fn restore_desktop_wallpaper(&mut self) {
+        if !self.has_painted_this_session {
+            // This run never changed the desktop wallpaper; repainting it would
+            // only cost a full desktop refresh (NFR-5).
+            return;
+        }
         let Some(previous) = self.previous_wallpaper.take() else {
             return;
         };
         if let Err(error) = set_wallpaper(&previous) {
             tracing::warn!(path = %previous.display(), %error, "could not restore the desktop wallpaper");
         }
-        // Keep the backup file only when the running session never painted a
-        // new wallpaper, so a later start can still hand the user's wallpaper
-        // back.
-        if !self.has_painted_this_session {
-            remember_wallpaper(Some(&previous));
-        }
-    }
-
-    /// Keep `path` as the wallpaper to restore on exit, without painting it now.
-    fn restore_desktop_wallpaper_on_exit(&mut self, path: Option<PathBuf>) {
-        self.previous_wallpaper = path;
     }
 
     fn has_painted_this_session(&self) -> bool {
@@ -652,74 +646,17 @@ impl DisplayBackend for Win32Backend {
         Ok(true)
     }
 
+    fn begin_video_crossfade(&mut self, surface: SurfaceHandle, duration_ms: u32) {
+        self.video_presenter.begin_fade(surface.0, duration_ms);
+    }
+
     fn release_video_presenter(&mut self, surface: Option<SurfaceHandle>) {
         self.video_presenter.release(surface.map(|s| s.0));
     }
 }
 
-/// Cache file that survives a crash, so the next start can put the user's
-/// wallpaper back even when the process was killed instead of shut down.
-pub fn wallpaper_backup_file() -> Option<PathBuf> {
-    lwe_core::paths::cache_dir()
-        .ok()
-        .map(|dir| dir.join(WALLPAPER_BACKUP_FILE))
-}
-
-/// Write (or clear) the remembered wallpaper path.
-fn remember_wallpaper(path: Option<&Path>) {
-    let Some(file) = wallpaper_backup_file() else {
-        return;
-    };
-    let result = match path {
-        Some(path) => {
-            if let Some(parent) = file.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&file, path.to_string_lossy().as_bytes())
-        }
-        None => match std::fs::remove_file(&file) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        },
-    };
-    if let Err(error) = result {
-        tracing::debug!(path = %file.display(), %error, "cannot update the wallpaper backup");
-    }
-}
-
-/// Wallpaper a previous run switched in and never restored.
-///
-/// This only reads the backup file. Putting the wallpaper back means a full
-/// desktop repaint (~250 ms on the test machine), and a start that shows a
-/// still image would repaint the user's wallpaper and immediately replace it
-/// with ours (NFR-5). The path is therefore adopted as the wallpaper to
-/// restore instead: it goes back when this run ends, or as soon as a start
-/// finds nothing to show.
-///
-/// The path is not checked here on purpose: a stat on a wallpaper that lives in
-/// a cloud-backed or network folder blocks for hundreds of milliseconds in a
-/// cold process (measured: 350 ms), and restoring it fails gracefully anyway.
-fn stale_wallpaper() -> Option<PathBuf> {
-    let file = wallpaper_backup_file()?;
-    let contents = std::fs::read_to_string(&file).ok()?;
-    let previous = contents.trim();
-    if previous.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(previous);
-    tracing::info!(
-        path = %path.display(),
-        "a previous run left the desktop wallpaper switched; it will be restored on exit"
-    );
-    Some(path)
-}
-
 /// Longest wallpaper path Windows reports, including the terminating NUL.
 const MAX_WALLPAPER_PATH: usize = 260;
-
-/// Cache file holding the wallpaper to restore after a crash.
-const WALLPAPER_BACKUP_FILE: &str = "wallpaper-backup.txt";
 
 /// Wallpaper currently shown by the shell, if it reports one.
 fn current_wallpaper() -> Option<PathBuf> {

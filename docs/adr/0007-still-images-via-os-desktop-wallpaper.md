@@ -36,10 +36,10 @@ Hand still images to the OS desktop wallpaper.
   Explorer paints it, the icons stay above it, and `lwed` needs no GPU device.
 - Backends without a wallpaper API return `Ok(false)`; the daemon then uploads
   the image to the GPU as before.
-- The user's wallpaper is recorded once, before the first change, and restored
-  when other content takes over, on `lwe clear`, on clean shutdown (`Drop`), and
-  on the next start when a crash left it behind (`wallpaper-backup.txt` in the
-  cache directory).
+- The user's wallpaper is read from the shell at every start, before any
+  change, and restored when other content takes over, on `lwe clear`, and on
+  clean shutdown (`Drop`). A path cached by an earlier run is never reused, so a
+  wallpaper changed while the daemon was stopped is respected.
 
 ## Consequences
 
@@ -55,4 +55,10 @@ Hand still images to the OS desktop wallpaper.
   directory. Deleting that file while running makes Explorer fall back to a
   solid colour.
 - If the process is killed without running `Drop`, the wallpaper stays until the
-  next start restores it from the backup file.
+  user changes it or the next start paints a new still image; that start
+  captures the wallpaper in use at that moment.
+- Crossfade (FR-1.6) keeps the decoded RGBA buffer for the current still image
+  so the outgoing image can be uploaded to the GPU for an image-to-image or
+  image-to-shader fade. During the fade the image lives on the GPU and the OS
+  wallpaper is painted when the fade ends; with `crossfade_ms = 0` or on the
+  first image no GPU work happens.

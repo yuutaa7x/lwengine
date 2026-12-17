@@ -33,7 +33,7 @@ Pilih **Exit** di menu tray untuk keluar.
 - **Monitors** — pilih target monitor, assign wallpaper terpilih, atau clear
   assignment per monitor / default.
 - **Power & Media** — ubah `pause_on_fullscreen`, `pause_on_battery_below`,
-  `max_height`, dan `hw_decode`. **Save & Reload** menulis `config.toml` lewat
+  `crossfade_ms`, `max_height`, dan `hw_decode`. **Save & Reload** menulis `config.toml` lewat
   `toml_edit` (komentar dan field tak dikenal dipertahankan) lalu mengirim
   `Reload` ke daemon.
 - **Status** — status daemon, adapter, uptime, jumlah wallpaper, frame drop,
@@ -45,14 +45,37 @@ Drop file gambar/video ke jendela GUI untuk langsung meng-assign-nya ke target
 terpilih (default: semua monitor), atau drop folder untuk menambahkannya ke
 library.
 
+## Tampilan
+
+Jendela memakai gaya Fluent (ala Settings Windows 11): sidebar navigasi di kiri
+dan kartu-kartu di halaman kanan. Tema awal mengikuti pengaturan Windows
+(terang/gelap), dan bisa diganti sementara lewat switch **Dark mode** di sidebar.
+Switch **Windows accent** memakai warna aksen Windows untuk tombol dan aksen UI.
+Tombol hamburger di atas sidebar menciutkan sidebar menjadi ikon saja (label
+muncul sebagai tooltip saat hover); saat diciutkan switch tema disembunyikan.
+Perpindahan halaman beranimasi fade/slide dan sidebar beranimasi saat
+menciut/membuka.
+
+Teks UI memakai font SF Pro Rounded (Regular dan Semibold) yang dibundel di
+dalam binary `lwe-gui`; glyph yang tidak tersedia jatuh ke font bawaan egui dan
+path memakai font monospace sistem.
+
 ## Tray icon
 
 Menu klik kanan tray:
 
-- **Show window**
-- **Pause** / **Resume**
-- **Open config** / **Open config folder**
-- **Exit**
+- **Show window** — menampilkan jendela lagi, juga dari keadaan minimize
+- **Status** — baris status daemon (`Wallpaper running` / `Wallpaper paused` /
+  `lwed offline`)
+- **Pause wallpaper** / **Resume wallpaper** — aktif sesuai status daemon
+  (nonaktif saat daemon offline)
+- **Open config** / **Open config folder** — membuka `config.toml` atau
+  foldernya; memakai path default bila daemon belum menjawab
+- **Exit** — keluar dari GUI dan menghapus ikon tray
+
+Klik kiri atau klik ganda pada ikon tray juga menampilkan jendela. Semua aksi
+tray tetap berfungsi saat jendela sedang tersembunyi di tray, dan `lwe-gui
+--minimized` tetap tersembunyi setelah frame pertamanya.
 
 ## Catatan
 

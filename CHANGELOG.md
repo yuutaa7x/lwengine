@@ -4,6 +4,82 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ## Unreleased
 
+### GUI: Fluent settings rework and tray menu (FR-5.5, FR-5.6)
+
+- Reworked `lwe-gui` into a Windows 11 Settings-style Fluent window: left
+  navigation rail (collapsible to icon-only with tooltips), rounded cards,
+  status bar, and animated sidebar/page transitions and control hover/toggle
+  states.
+- The initial theme follows the Windows light/dark setting; sidebar switches
+  toggle **Dark mode** and **Windows accent** (accent colour read from the
+  Settings accent registry value, falling back to `DWM\AccentColor`).
+- Bundled SF Pro Rounded (Regular/Semibold) as the GUI font, with the egui
+  default fonts as fallback and system monospace for paths.
+- Fixed the Library apply card layout and made the tray menu fully stateful:
+  status line, Pause/Resume enabled from daemon state, Show window restores
+  hidden and minimized windows, left click/double click opens the window, Open
+  config/folder fall back to the default config path, and Exit removes the tray
+  icon and quits.
+- Tray actions now work while the window is hidden in the tray: tray events
+  and a periodic hidden wake reach the eframe event loop, so Show, Pause/Resume,
+  Open config/folder, and Exit take effect without restoring the window first.
+  `lwe-gui --minimized` also stays hidden after its first frame.
+
+### M4 hardening: image crossfade, `.lwe` packages, cargo deny (FR-1.6, FR-2.5)
+
+- Still images now crossfade too (FR-1.6): during a transition the incoming and
+  outgoing images render on the GPU, and when the fade ends the image goes back
+  to the OS desktop wallpaper (ADR-0007 addendum). Works for image→image and
+  image↔shader; image↔native video on Windows remains a hard cut.
+- Content packages `.lwe` (FR-2.5, ADR-0011): a zip with `manifest.toml` and
+  assets, assigned with `package:<file>.lwe`. Kinds `shader`, `image`, and
+  `video`; the loader extracts safely into the cache directory. The library
+  index recognizes `.lwe` files, and the GUI shows them as `PACKAGE` tiles.
+- Added `deny.toml` and ran `cargo deny check` for the dependency, license,
+  advisory, and source audit.
+
+### M3 beta packaging and docs (FR-6.1, FR-7.1)
+
+- `lwe autostart on` and the Windows installer now start `lwe-gui.exe
+  --minimized` when the GUI is present (the GUI starts `lwed` and sits in the
+  tray); `lwed.exe` stays the fallback when the GUI is missing.
+- `scripts/package-windows.ps1` writes `SHA256SUMS.txt` next to the portable ZIP
+  and installer EXE, and both artifacts include `CHANGELOG.md`.
+- Added GitHub issue templates (bug report, feature request) for the beta
+  channel.
+- Added `docs/config-reference.md`; updated WorkerW troubleshooting in
+  `docs/quickstart-win.md` (desktop icon toggle, Windows 11 24H2 still images,
+  DPI manifest note).
+- Verified the per-user installer and portable ZIP: silent install/uninstall
+  removes the install dir, Run value, and uninstall key while keeping the user
+  config.
+
+### Desktop wallpaper restore
+
+- `lwed` now reads the desktop wallpaper currently in use at every start and
+  restores that one when still images stop being shown or on exit. The cached
+  `wallpaper-backup.txt` from an earlier run is no longer used, so a wallpaper
+  changed while the daemon was stopped is not overwritten with an old one.
+
+### Crossfade (FR-1.6)
+
+- New `[general] crossfade_ms` setting (default 400 ms, `0` = hard cut), also
+  editable in the GUI Power & Media tab.
+- Video-to-video transitions on the native Windows D3D11 presenter blend the
+  outgoing frame into the incoming frames; GPU-rendered content (shaders and
+  non-native video/image) crossfades in `lwe-render` with a composite shader.
+- Still images on Windows are painted by the OS desktop; crossfade for images
+  is handled in the M4 section above.
+
+### Playlist and tray (FR-1.5, FR-5.5)
+
+- Per-monitor and `[default]` playlists with `playlist`, `playlist_interval_secs`,
+  and `playlist_order` (`sequential`/`shuffle`) in `config.toml`. The daemon
+  cycles items after each interval and pauses the cycle with rendering.
+- `lwe set` clears the playlist for the target monitor so a single wallpaper
+  applies immediately.
+- Tray left-click now shows the window; right-click opens the tray menu.
+
 ### GUI application (FR-5.6, FR-5.7, P1)
 
 - `lwe-gui` is now a working settings window (FR-5.6) backed by the daemon IPC:

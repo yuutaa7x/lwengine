@@ -19,6 +19,7 @@ use toml_edit::{Document, Item, Table, value};
 pub struct Settings {
     pub pause_on_fullscreen: bool,
     pub pause_on_battery_below: u8,
+    pub crossfade_ms: u32,
     pub max_height: u32,
     pub hw_decode: HwDecode,
 }
@@ -29,6 +30,7 @@ impl Settings {
         Self {
             pause_on_fullscreen: config.general.pause_on_fullscreen,
             pause_on_battery_below: config.general.pause_on_battery_below,
+            crossfade_ms: config.general.crossfade_ms,
             max_height: config.media.max_height,
             hw_decode: config.media.hw_decode,
         }
@@ -87,6 +89,7 @@ fn patch(text: &str, settings: &Settings) -> Result<String, String> {
     let general = section(&mut document, "general")?;
     general["pause_on_fullscreen"] = value(settings.pause_on_fullscreen);
     general["pause_on_battery_below"] = value(i64::from(settings.pause_on_battery_below));
+    general["crossfade_ms"] = value(i64::from(settings.crossfade_ms));
 
     let media = section(&mut document, "media")?;
     media["max_height"] = value(i64::from(settings.max_height));
@@ -140,6 +143,7 @@ unknown = "keep me"
         let settings = Settings {
             pause_on_fullscreen: true,
             pause_on_battery_below: 15,
+            crossfade_ms: 250,
             max_height: 720,
             hw_decode: HwDecode::Off,
         };
@@ -153,6 +157,7 @@ unknown = "keep me"
         let config: Config = toml::from_str(&patched).expect("patched config must parse");
         assert!(config.general.pause_on_fullscreen);
         assert_eq!(config.general.pause_on_battery_below, 15);
+        assert_eq!(config.general.crossfade_ms, 250);
         assert_eq!(config.general.library, vec![PathBuf::from("C:/Wallpapers")]);
         assert_eq!(config.media.max_height, 720);
         assert_eq!(config.media.hw_decode, HwDecode::Off);
@@ -163,6 +168,7 @@ unknown = "keep me"
         let settings = Settings {
             pause_on_fullscreen: true,
             pause_on_battery_below: 20,
+            crossfade_ms: 400,
             max_height: 0,
             hw_decode: HwDecode::Auto,
         };
@@ -179,6 +185,7 @@ unknown = "keep me"
         let settings = Settings {
             pause_on_fullscreen: false,
             pause_on_battery_below: 5,
+            crossfade_ms: 400,
             max_height: 1440,
             hw_decode: HwDecode::Auto,
         };

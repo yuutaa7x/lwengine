@@ -24,7 +24,11 @@ pub fn resolve(config: &Config, monitor: &MonitorId) -> Option<Assignment> {
         Some(entry) => entry,
         None => config.default.as_ref()?,
     };
-    let spec = entry.wallpaper.clone()?;
+    let spec = if let Some(first) = entry.playlist.first() {
+        first.clone()
+    } else {
+        entry.wallpaper.clone()?
+    };
     Some(Assignment {
         spec,
         fit: entry.fit.unwrap_or_default(),
@@ -101,6 +105,20 @@ wallpaper = "image:fallback.png"
         let config = Config::default();
         let monitor: MonitorId = "DP-1:0x01".parse().unwrap();
         assert_eq!(resolve(&config, &monitor), None);
+    }
+
+    #[test]
+    fn playlist_first_item_takes_precedence_over_wallpaper() {
+        let config = config(
+            r#"
+[default]
+wallpaper = "image:fallback.png"
+playlist = ["video:one.mp4", "video:two.mp4"]
+"#,
+        );
+        let monitor: MonitorId = "DP-1:0x01".parse().unwrap();
+        let assignment = resolve(&config, &monitor).expect("must resolve");
+        assert_eq!(assignment.spec, spec("video:one.mp4"));
     }
 
     #[test]

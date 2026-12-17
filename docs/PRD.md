@@ -87,7 +87,7 @@ Prioritas: **P0** = wajib untuk v1.0, **P1** = target v1.0 jika jadwal memungkin
 | FR-1.3 | Library berupa folder yang di-watch; file baru otomatis terindeks (debounce 500 ms). | P0 |
 | FR-1.4 | Mode fit per monitor: `cover`, `contain`, `stretch`, `center`. | P0 |
 | FR-1.5 | Playlist per monitor dengan interval dan urutan (sequential/shuffle) + opsi pause saat fullscreen. | P1 |
-| FR-1.6 | Transisi `crossfade` antar wallpaper (durasi configurable, default 400 ms). | P1 |
+| FR-1.6 | Transisi `crossfade` antar wallpaper (durasi configurable, default 400 ms; `0` = cut). Video→video di Windows, konten GPU, gambar→gambar, dan gambar↔shader sudah didukung; gambar↔video native Windows masih cut. | P1 |
 | FR-1.7 | Jadwal berbasis waktu (mis. pagi: shader; malam: video) dengan timezone lokal. | P2 |
 
 ### 5.2 Tipe Konten (FR-2)
@@ -98,7 +98,7 @@ Prioritas: **P0** = wajib untuk v1.0, **P1** = target v1.0 jika jadwal memungkin
 | FR-2.2 | Video: MP4/MOV (H.264, HEVC) dan WebM (VP9); loop seamless; frame timing mengikuti fps sumber, tanpa fps cap. | P0 |
 | FR-2.3 | Shader prosedural WGSL single-pass dengan uniform `time`, `resolution`, `mouse` (mouse = 0 di background). | P0 |
 | FR-2.4 | Shader multi-pass + input tekstur (image/video sebagai sampler). | P1 |
-| FR-2.5 | Paket konten `.lwp` = zip berisi `manifest.toml` + asset, sehingga satu wallpaper bisa terdiri dari shader + tekstur. | P1 |
+| FR-2.5 | Paket konten `.lwe` = zip berisi `manifest.toml` + asset, sehingga satu wallpaper bisa terdiri dari shader/gambar/video + berkas pendukung. | P1 |
 | FR-2.6 | Wallpaper web (HTML/CSS/JS) via WebView2 (Windows) dan WebKitGTK (Linux), offscreen render. | P2 |
 | FR-2.7 | Audio-out untuk video (default mute). | P2 |
 | FR-2.8 | Audio-reactive shader (FFT dari output/line-in). | P2 |
@@ -246,6 +246,7 @@ Keputusan teknologi yang sudah diambil (detail di ADR):
 [general]
 pause_on_fullscreen = true
 pause_on_battery_below = 20
+crossfade_ms = 400
 library = ["~/Pictures/Wallpapers"]
 
 [monitor."DEL41A2:0x0A1B"]
@@ -279,7 +280,7 @@ wallpaper = "image:fallback.jpg"
 ## 10. Pertanyaan Terbuka
 
 1. **GUI stack**: Tauri (web UI) vs `egui` (native, kecil) vs UI native per platform? Keputusan dibutuhkan sebelum M3.
-2. **Format paket konten**: `.lwp` (zip) cukup, atau perlu registry/versi + dependency?
+2. **Format paket konten**: `.lwe` (zip, lihat ADR-0011) cukup, atau perlu registry/versi + dependency?
 3. **Lock screen** masuk v1.0 atau v1.1? (Saat ini P2.)
 4. **Telemetri**: hanya crash opt-in, atau metrik performa anonim opt-in?
 5. **Lisensi proyek**: MIT/Apache-2.0 dual (disarankan) vs MPL-2.0?

@@ -86,7 +86,7 @@ impl Gpu {
         // Try the normal request first; if it returns a non-D3D12 adapter,
         // fall back to an explicit D3D12 adapter from enumerate.
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: wgpu::PowerPreference::LowPower,
             force_fallback_adapter: false,
             compatible_surface: None,
         }))
@@ -154,7 +154,7 @@ impl Gpu {
                 let instance = self.ensure_instance();
                 let adapter =
                     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        power_preference: wgpu::PowerPreference::LowPower,
                         force_fallback_adapter,
                         compatible_surface: Some(surface),
                     }));

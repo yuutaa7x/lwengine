@@ -185,6 +185,11 @@ pub struct General {
     ///
     /// `0` disables crossfade (hard cut). Defaults to 400 ms.
     pub crossfade_ms: u32,
+    /// Enable the cross-process frame tap (ADR-0012, e.g. for WacOS).
+    ///
+    /// Disabled by default so normal users do not pay for an extra D3D11 device
+    /// and per-frame GPU copy.
+    pub frame_tap: bool,
 }
 
 impl Default for General {
@@ -194,6 +199,7 @@ impl Default for General {
             pause_on_battery_below: 20,
             library: Vec::new(),
             crossfade_ms: 400,
+            frame_tap: false,
         }
     }
 }

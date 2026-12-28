@@ -1405,6 +1405,17 @@ impl State {
     /// Bind the frame tap to the first target with GPU content, or refresh its
     /// sequence before a render pass.
     fn prepare_frame_tap(&mut self) {
+        if !self.config.general.frame_tap {
+            if self.frame_tap_key.take().is_some()
+                || self.video_tap.take().is_some()
+                || self.frame_tap_size != (0, 0)
+            {
+                self.renderer.clear_frame_tap();
+                self.backend.clear_frame_tap();
+                self.frame_tap_size = (0, 0);
+            }
+            return;
+        }
         let key = self
             .frame_tap_key
             .filter(|key| self.renderer.has_content(*key))
@@ -1708,7 +1719,11 @@ impl State {
                     }
                     ready.push((monitor, frame));
                 }
-                None => playback.next_due = now + Duration::from_millis(2),
+                None => {
+                    playback.next_due = now
+                        + (playback.interval / 4)
+                            .clamp(Duration::from_millis(4), Duration::from_millis(16));
+                }
             }
         }
         for (monitor, frame) in ready {

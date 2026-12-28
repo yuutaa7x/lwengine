@@ -61,6 +61,7 @@ wallpaper = "image:fallback.jpg"
 | `pause_on_fullscreen` | bool | `true` | Pause render saat ada aplikasi fullscreen aktif (FR-6.2). |
 | `pause_on_battery_below` | integer 0–100 | `20` | Pause saat memakai baterai dan persentase di bawah nilai ini. `0` mematikan aturan baterai (FR-6.4). |
 | `crossfade_ms` | integer 0–10000 | `400` | Durasi crossfade antar wallpaper/playlist dalam milidetik. `0` = potong langsung (FR-1.6). |
+| `frame_tap` | bool | `false` | Mengaktifkan cross-process frame tap (ADR-0012, mis. untuk WacOS). Default mati agar tidak membuat device D3D11 tambahan atau copy GPU tiap frame. |
 | `library` | array path | `[]` | Folder yang dipantau untuk wallpaper (FR-1.3). Folder harus ada saat ditambahkan lewat `lwe library add`. |
 
 ## `[media]`

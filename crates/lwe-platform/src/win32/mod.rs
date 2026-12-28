@@ -560,7 +560,10 @@ impl DisplayBackend for Win32Backend {
         let covers_monitor = foreground
             .as_ref()
             .is_some_and(|(hwnd, _)| foreground_covers_monitor(*hwnd));
-        let fullscreen_app = query_fullscreen && !shell_host && covers_monitor;
+        // Pause whenever any non-shell window is focused (windowed, maximized,
+        // or fullscreen); keep playing only while the desktop/shell is active.
+        let _ = covers_monitor;
+        let fullscreen_app = (foreground.is_some() && !shell_host) || (query_fullscreen && !shell_host);
         if self.last_fullscreen_app != Some(fullscreen_app) || self.last_foreground != Some(fg_hwnd)
         {
             self.last_fullscreen_app = Some(fullscreen_app);

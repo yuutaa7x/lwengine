@@ -16,16 +16,10 @@ pub mod resolve;
 pub mod supervisor;
 pub mod update;
 
-/// Version embedded from the release tag at package time (`LWE_VERSION`), or
-/// the workspace package version for local builds.
-pub const VERSION: &str = match option_env!("LWE_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
+/// Version resolved by `build.rs`: `LWE_VERSION` for release builds, the
+/// nearest git tag for local builds, or the package version as fallback.
+pub const VERSION: &str = env!("LWE_VERSION");
 
-/// Release tag embedded at package time (`LWE_RELEASE_TAG`), or `dev` for
-/// local builds that were not produced from a git tag.
-pub const RELEASE_TAG: &str = match option_env!("LWE_RELEASE_TAG") {
-    Some(tag) => tag,
-    None => "dev",
-};
+/// Release tag resolved by `build.rs`: `LWE_RELEASE_TAG`, the nearest git tag,
+/// or `dev` when building outside a tagged checkout.
+pub const RELEASE_TAG: &str = env!("LWE_RELEASE_TAG");

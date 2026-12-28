@@ -2854,7 +2854,7 @@ fn main() {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
             "lwe-gui {}\n\nUsage: lwe-gui [--minimized]\n\n  --minimized  start hidden in the tray\n",
-            env!("CARGO_PKG_VERSION")
+            lwe_core::VERSION
         );
         return;
     }

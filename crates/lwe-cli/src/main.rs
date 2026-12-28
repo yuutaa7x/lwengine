@@ -11,7 +11,7 @@ use lwe_core::ipc::{self, Command as IpcCommand, Payload, Request};
 use lwe_core::paths::ProjectPaths;
 
 #[derive(Debug, Parser)]
-#[command(name = "lwe", version, about = "Control the LWEngine daemon")]
+#[command(name = "lwe", version = VERSION, about = "Control the LWEngine daemon")]
 struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]

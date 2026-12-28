@@ -33,6 +33,10 @@ All entries here are under `Unreleased` until they land on `main`.
 - Windows release builds now embed `LWE_VERSION`/`LWE_RELEASE_TAG` from the
   release tag and name the ZIP/setup EXE with that version instead of the
   workspace `0.1.0`.
+- Local builds resolve the version from the nearest git tag when
+  `LWE_VERSION` is unset, and `lwe --version`, `lwed --version`, and
+  `lwe-gui --help` report that embedded version instead of the Cargo
+  placeholder.
 
 ### WacOS live backdrop support and fullscreen pause fix
 

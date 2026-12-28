@@ -35,7 +35,7 @@ use tracing::{debug, error, info, warn};
 use crate::render::{Command as RenderCommand, LoadJob, Snapshot};
 
 #[derive(Debug, Parser)]
-#[command(name = "lwed", version, about = "LWEngine background daemon")]
+#[command(name = "lwed", version = VERSION, about = "LWEngine background daemon")]
 struct Args {
     /// Path to config.toml (defaults to the per-user config directory).
     #[arg(long, value_name = "PATH")]

@@ -146,11 +146,27 @@ foreach ($exe in $exes) {
 }
 Copy-Item (Join-Path $root "assets\lwengine.ico") $out -Force
 
+# Bundle the FFmpeg command-line tools next to the DLLs so the GUI's
+# compress & resize feature works in the release build without a system
+# ffmpeg installation.
+$toolExes = @()
+if ($useVideoFfmpeg) {
+    foreach ($tool in @("ffmpeg.exe", "ffprobe.exe")) {
+        $toolPath = Join-Path $MinGW $tool
+        if (Test-Path $toolPath) {
+            Copy-Item $toolPath $out -Force
+            $toolExes += $toolPath
+        } else {
+            Write-Warning "$tool not found in $MinGW; compress & resize will need ffmpeg on PATH"
+        }
+    }
+}
+
 # Breadth-first: resolve every import from the MSYS2 bin folder. DLLs that are
 # not there are Windows system DLLs and must not be copied.
 $seen = @{}
 $queue = [System.Collections.Generic.Queue[string]]::new()
-foreach ($exe in $exes) { $queue.Enqueue($exe) }
+foreach ($exe in ($exes + $toolExes)) { $queue.Enqueue($exe) }
 $copied = 0
 $bundledFfmpeg = $false
 while ($queue.Count -gt 0) {

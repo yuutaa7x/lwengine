@@ -13,6 +13,27 @@ All entries here are under `Unreleased` until they land on `main`.
   them directly to the GitHub release for that tag. The release build uses the
   vendored `ffmpeg-sys-next` patch for clang 21+ AVX-512 headers.
 
+### Library dedupe, monitor resize, and opt-in updates
+
+- The Library tab probes video resolutions and automatically detects duplicate
+  clips by normalized filename (resolution/ezgif derivatives) or a perceptual
+  thumbnail hash. A **Duplicate videos** section groups copies with the smaller
+  resolution first and the larger resolution below; every video tile shows its
+  resolution.
+- Added **Compress & resize to monitor**: resizes and H.264-compresses the
+  selected video to the target monitor chosen in the Library/Monitors tab
+  (letterboxed, no audio) into a new `*-WxH.mp4` file, never overwriting an
+  existing file, then rescans the library. Release bundles also include
+  `ffmpeg.exe`/`ffprobe.exe` (alongside the FFmpeg DLLs) so it works without a
+  system FFmpeg install.
+- Added opt-in update checks in **Power & Media** (`[updates]`, ADR-0013):
+  checks GitHub releases for `stable`/`beta`, shows release notes, downloads the
+  setup EXE with `curl`, verifies `SHA256SUMS.txt`, and launches the Inno Setup
+  installer. Auto-check only runs when `enabled = true`.
+- Windows release builds now embed `LWE_VERSION`/`LWE_RELEASE_TAG` from the
+  release tag and name the ZIP/setup EXE with that version instead of the
+  workspace `0.1.0`.
+
 ### WacOS live backdrop support and fullscreen pause fix
 
 - Added a cross-process frame tap (ADR-0012): two named D3D11 BGRA8 shared

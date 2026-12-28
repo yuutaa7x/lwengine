@@ -21,6 +21,7 @@ mod config_edit;
 mod ipc;
 mod library;
 mod theme;
+mod update;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ use egui::{
     Align, Align2, CentralPanel, Color32, Context, CornerRadius, FontId, Layout, RichText,
     ScrollArea, Stroke, StrokeKind, TextureHandle, TextureOptions, TopBottomPanel, Ui, Vec2,
 };
-use lwe_core::config::{Fit, HwDecode, WallpaperSource, WallpaperSpec};
+use lwe_core::config::{Fit, HwDecode, UpdateChannel, WallpaperSource, WallpaperSpec};
 use lwe_core::ipc::{AssignmentEntry, Command as IpcCommand, LibraryFolder, Payload};
 use lwe_core::monitor::MonitorInfo;
 use theme::{CARD_RADIUS, NavIcon, Palette, SidebarIcon};
@@ -101,6 +102,13 @@ enum Action {
     },
     SaveSettings,
     ResetConfig,
+    CheckUpdate,
+    InstallUpdate,
+    CompressVideo {
+        path: PathBuf,
+        width: u32,
+        height: u32,
+    },
     Rescan,
     DropPaths(Vec<PathBuf>),
     RequestDelete {
@@ -205,6 +213,14 @@ struct LweApp {
     scanned_folders: Vec<PathBuf>,
     scan_errors: Vec<String>,
     folder_pick: Option<Receiver<Option<PathBuf>>>,
+    update_rx: Option<Receiver<update::UpdateMessage>>,
+    update_checking: bool,
+    update_installing: bool,
+    update_outcome: Option<update::CheckOutcome>,
+    update_auto_checked: bool,
+    compress_handle: Option<library::CompressHandle>,
+    compress_label: Option<String>,
+    video_hashes: HashMap<PathBuf, u64>,
     /// File waiting for the user to confirm permanent deletion.
     pending_delete: Option<PathBuf>,
     notice: Option<Notice>,
@@ -280,6 +296,14 @@ impl LweApp {
             scanned_folders: Vec::new(),
             scan_errors: Vec::new(),
             folder_pick: None,
+            update_rx: None,
+            update_checking: false,
+            update_installing: false,
+            update_outcome: None,
+            update_auto_checked: false,
+            compress_handle: None,
+            compress_label: None,
+            video_hashes: HashMap::new(),
             pending_delete: None,
             notice: None,
             dark,
@@ -658,9 +682,131 @@ impl LweApp {
                     original: settings.clone(),
                     current: settings,
                 });
+                self.maybe_auto_update_check();
             }
             Err(error) => self.notice_err(format!("cannot read the config: {error}")),
         }
+    }
+
+    fn maybe_auto_update_check(&mut self) {
+        if self.update_auto_checked {
+            return;
+        }
+        self.update_auto_checked = true;
+        let enabled = self
+            .settings
+            .as_ref()
+            .is_some_and(|state| state.current.updates_enabled);
+        if enabled {
+            self.start_update_check();
+        }
+    }
+
+    fn update_channel(&self) -> UpdateChannel {
+        self.settings
+            .as_ref()
+            .map_or(UpdateChannel::Stable, |state| state.current.updates_channel)
+    }
+
+    fn start_update_check(&mut self) {
+        if self.update_checking || self.update_installing {
+            return;
+        }
+        self.update_checking = true;
+        self.update_rx = Some(update::spawn_check(self.update_channel()));
+    }
+
+    fn poll_update(&mut self, ctx: &Context) {
+        let event = match &self.update_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(message) => Some(Ok(message)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        let Some(event) = event else {
+            return;
+        };
+        self.update_rx = None;
+        match event {
+            Ok(update::UpdateMessage::Checked(Ok(outcome))) => {
+                self.update_checking = false;
+                let tag = outcome.release.tag_name.clone();
+                let newer = outcome.newer;
+                self.update_outcome = Some(outcome);
+                if newer {
+                    self.notice_ok(format!("update available: {tag}"));
+                } else {
+                    self.notice_ok(format!("LWEngine is up to date ({tag})"));
+                }
+            }
+            Ok(update::UpdateMessage::Checked(Err(error))) => {
+                self.update_checking = false;
+                self.notice_err(format!("update check failed: {error}"));
+            }
+            Ok(update::UpdateMessage::Installed(Ok(tag))) => {
+                self.update_installing = false;
+                self.notice_ok(format!("installer for {tag} launched"));
+                self.quit(ctx);
+            }
+            Ok(update::UpdateMessage::Installed(Err(error))) => {
+                self.update_installing = false;
+                self.notice_err(format!("update install failed: {error}"));
+            }
+            Err(()) => {
+                self.update_checking = false;
+                self.update_installing = false;
+                self.notice_err("update worker stopped unexpectedly");
+            }
+        }
+    }
+
+    fn poll_compress(&mut self) {
+        let outcome = match &self.compress_handle {
+            Some(handle) => match handle.events.try_recv() {
+                Ok(event) => Some(Ok(event)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => None,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.compress_handle = None;
+        self.compress_label = None;
+        match outcome {
+            Ok(library::CompressEvent::Done {
+                output,
+                width,
+                height,
+            }) => {
+                let name = file_name(&output);
+                self.notice_ok(format!("compressed {name} ({width}x{height})"));
+                self.scanned_folders.clear();
+                self.start_scan();
+            }
+            Ok(library::CompressEvent::Failed(error)) => self.notice_err(error),
+            Err(()) => self.notice_err("video compressor stopped unexpectedly"),
+        }
+    }
+
+    fn compress_target(&self) -> Option<(PathBuf, u32, u32)> {
+        let path = self.selected_library_path()?;
+        let item = self.items.iter().find(|item| item.path == path)?;
+        if item.kind != MediaKind::Video {
+            return None;
+        }
+        let monitor = match &self.selected_monitor {
+            Some(id) => self
+                .monitors
+                .iter()
+                .find(|monitor| monitor.id.as_str() == id),
+            None if self.monitors.len() == 1 => self.monitors.first(),
+            None => None,
+        }?;
+        Some((path, monitor.size_px.0, monitor.size_px.1))
     }
 
     fn poll_folder_pick(&mut self) {
@@ -769,9 +915,13 @@ impl LweApp {
 
                     let paths: HashSet<&PathBuf> = items.iter().map(|item| &item.path).collect();
                     self.thumbnails.retain(|path, _| paths.contains(path));
+                    self.video_hashes.retain(|path, _| paths.contains(path));
                     self.items = items;
                 }
-                ScanEvent::Thumbnail { path, image } => {
+                ScanEvent::Thumbnail { path, image, hash } => {
+                    if let Some(hash) = hash {
+                        self.video_hashes.insert(path.clone(), hash);
+                    }
                     if let std::collections::hash_map::Entry::Vacant(slot) =
                         self.thumbnails.entry(path)
                     {
@@ -786,6 +936,11 @@ impl LweApp {
                             TextureOptions::LINEAR,
                         );
                         slot.insert(texture);
+                    }
+                }
+                ScanEvent::Resolution { path, resolution } => {
+                    if let Some(item) = self.items.iter_mut().find(|item| item.path == path) {
+                        item.resolution = resolution;
                     }
                 }
                 ScanEvent::Done { errors } => {
@@ -843,6 +998,34 @@ impl LweApp {
             }
             Action::SaveSettings => self.save_settings(),
             Action::ResetConfig => self.reset_config(),
+            Action::CheckUpdate => self.start_update_check(),
+            Action::InstallUpdate => {
+                if self.update_checking || self.update_installing {
+                    return;
+                }
+                if let Some(outcome) = &self.update_outcome {
+                    let tag = outcome.release.tag_name.clone();
+                    self.update_installing = true;
+                    self.update_rx = Some(update::spawn_install(outcome.release.clone()));
+                    self.notice_ok(format!("downloading update {tag}"));
+                } else {
+                    self.notice_err("check for updates first");
+                }
+            }
+            Action::CompressVideo {
+                path,
+                width,
+                height,
+            } => {
+                if self.compress_handle.is_some() {
+                    self.notice_err("a compression job is already running");
+                    return;
+                }
+                let label = file_name(&path);
+                self.compress_label = Some(label.clone());
+                self.compress_handle = Some(library::spawn_compress(path, width, height));
+                self.notice_ok(format!("compressing {label} to {width}x{height}"));
+            }
             Action::Rescan => {
                 self.scanned_folders.clear();
                 self.start_scan();
@@ -1255,6 +1438,17 @@ impl LweApp {
         });
 
         let delete_target = self.selected_library_path();
+        let compress_target = self.compress_target();
+        let compress_label = self.compress_label.clone();
+        let compress_busy = self.compress_handle.is_some();
+        let compress_button_text = match &compress_target {
+            Some((_, width, height)) => format!("Compress & resize to {width}x{height}"),
+            None => "Compress & resize to monitor".to_owned(),
+        };
+        let monitor_target_text = match &self.selected_monitor {
+            Some(id) => self.monitor_label(id),
+            None => "Target: All monitors (default)".to_owned(),
+        };
         ui.add_space(10.0);
         theme::card(ui, p, |ui| {
             theme::section_title(ui, p, "Apply wallpaper");
@@ -1269,6 +1463,26 @@ impl LweApp {
                             ui.selectable_value(&mut self.fit, fit, fit.as_str());
                         }
                     });
+                let mut target_choice = self.selected_monitor.clone();
+                let combo = egui::ComboBox::from_id_salt("library_target")
+                    .width(230.0)
+                    .selected_text(monitor_target_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut target_choice, None, "All monitors (default)");
+                        for monitor in &self.monitors {
+                            ui.selectable_value(
+                                &mut target_choice,
+                                Some(monitor.id.as_str().to_owned()),
+                                format!(
+                                    "{} ({}x{})",
+                                    monitor.name, monitor.size_px.0, monitor.size_px.1
+                                ),
+                            );
+                        }
+                    });
+                if combo.response.changed() {
+                    self.selected_monitor = target_choice;
+                }
                 if theme::primary_button(ui, p, "Apply to all monitors").clicked() {
                     actions.push(Action::ApplySelection { monitor: None });
                 }
@@ -1276,7 +1490,33 @@ impl LweApp {
                 if theme::secondary_button(ui, p, "Apply to selected monitor").clicked() {
                     actions.push(Action::ApplySelection { monitor: target });
                 }
+                ui.add_enabled_ui(compress_target.is_some() && !compress_busy, |ui| {
+                    if theme::secondary_button(ui, p, &compress_button_text).clicked()
+                        && let Some((path, width, height)) = &compress_target
+                    {
+                        actions.push(Action::CompressVideo {
+                            path: path.clone(),
+                            width: *width,
+                            height: *height,
+                        });
+                    }
+                })
+                .response
+                .on_disabled_hover_text(
+                    "Select a video in the library and choose one monitor as target first",
+                );
             });
+            if let Some(label) = &compress_label {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!("Compressing {label}..."))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                });
+            }
             theme::divider(ui, p);
             ui.horizontal_wrapped(|ui| {
                 let target = self.selected_monitor.clone();
@@ -1336,6 +1576,125 @@ impl LweApp {
                 }
             });
         });
+
+        let duplicate_groups = library::duplicate_groups(&self.items, &self.video_hashes);
+        if !duplicate_groups.is_empty() {
+            ui.add_space(10.0);
+            theme::card(ui, p, |ui| {
+                theme::section_title(ui, p, "Duplicate videos");
+                ui.label(
+                    RichText::new(
+                        "Same video detected by name or preview. Smaller resolution is listed first; larger resolution is below.",
+                    )
+                    .size(12.0)
+                    .color(p.muted),
+                );
+                ui.add_space(4.0);
+                for (group_index, group) in duplicate_groups.iter().enumerate() {
+                    if group_index > 0 {
+                        theme::divider(ui, p);
+                        ui.add_space(4.0);
+                    }
+                    if let Some(&first_index) = group.first()
+                        && let Some(first) = self.items.get(first_index)
+                    {
+                        let title = library::normalized_title(&first.name);
+                        ui.label(
+                            RichText::new(format!(
+                                "{title} ({} versions, smaller to larger)",
+                                group.len()
+                            ))
+                            .size(12.0)
+                            .color(p.muted),
+                        );
+                    }
+                    ui.add_space(2.0);
+                    for &index in group {
+                        let Some(item) = self.items.get(index) else {
+                            continue;
+                        };
+                        let spec = spec_for_item(item);
+                        let selected = self.selection.as_deref() == Some(spec.as_str());
+                        let item_name = item.name.clone();
+                        let item_path = item.path.clone();
+                        let resolution = item.resolution;
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 44.0),
+                            egui::Sense::click(),
+                        );
+                        let hovered = response.hovered();
+                        let painter = ui.painter();
+                        let bg = if selected {
+                            if p.dark {
+                                Color32::from_rgb(0x30, 0x30, 0x30)
+                            } else {
+                                Color32::from_rgb(0xef, 0xf5, 0xfb)
+                            }
+                        } else if hovered {
+                            p.card_hover
+                        } else if p.dark {
+                            Color32::from_rgb(0x22, 0x22, 0x22)
+                        } else {
+                            Color32::from_rgb(0xf3, 0xf3, 0xf3)
+                        };
+                        let stroke = if selected {
+                            Stroke::new(1.5_f32, p.accent)
+                        } else {
+                            Stroke::new(1.0_f32, p.border)
+                        };
+                        painter.rect(rect, CornerRadius::same(6), bg, stroke, StrokeKind::Inside);
+                        let thumb_rect = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(6.0, 4.0),
+                            Vec2::splat(36.0),
+                        );
+                        painter.rect_filled(
+                            thumb_rect,
+                            CornerRadius::same(4),
+                            if p.dark {
+                                Color32::from_rgb(0x18, 0x18, 0x18)
+                            } else {
+                                Color32::from_rgb(0xe8, 0xe8, 0xe8)
+                            },
+                        );
+                        if let Some(texture) = self.thumbnails.get(&item_path) {
+                            let size = fit_into(texture.size_vec2(), Vec2::splat(36.0));
+                            let target = egui::Rect::from_center_size(thumb_rect.center(), size);
+                            painter.with_clip_rect(thumb_rect).image(
+                                texture.id(),
+                                target,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                Color32::WHITE,
+                            );
+                        }
+                        painter.text(
+                            egui::pos2(rect.min.x + 52.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            truncate_name(&item_name, 58),
+                            FontId::new(13.0, egui::FontFamily::Proportional),
+                            p.text,
+                        );
+                        let (res_text, res_color) = match resolution {
+                            Some((width, height)) => (format!("{width}x{height}"), p.accent),
+                            None => ("unknown resolution".to_owned(), p.muted),
+                        };
+                        painter.text(
+                            egui::pos2(rect.max.x - 12.0, rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            res_text,
+                            FontId::new(12.0, egui::FontFamily::Proportional),
+                            res_color,
+                        );
+                        if response.clicked() {
+                            self.selection = Some(spec);
+                        }
+                        response.on_hover_text(item_path.display().to_string());
+                    }
+                }
+            });
+        }
 
         ui.add_space(12.0);
         if self.scan.is_some() {
@@ -1430,10 +1789,16 @@ impl LweApp {
                             FontId::new(12.0, egui::FontFamily::Proportional),
                             p.text,
                         );
+                        let details = match (item.kind, item.resolution) {
+                            (MediaKind::Video, Some((width, height))) => {
+                                format!("VIDEO {width}x{height}")
+                            }
+                            _ => item.kind.label().to_owned(),
+                        };
                         painter.text(
                             egui::pos2(rect.center().x, image_rect.bottom() + 33.0),
                             Align2::CENTER_CENTER,
-                            item.kind.label(),
+                            details,
                             FontId::new(11.0, egui::FontFamily::Proportional),
                             p.muted,
                         );
@@ -1603,7 +1968,7 @@ impl LweApp {
             ui,
             p,
             "Power & Media",
-            "Edits [general] and [media] in config.toml. Saving reloads the daemon.",
+            "Edits [general], [media] and [updates] in config.toml. Saving reloads the daemon.",
         );
 
         if self.settings.is_none() {
@@ -1614,6 +1979,19 @@ impl LweApp {
         }
 
         let config_path = self.config_path.clone();
+        let update_checking = self.update_checking;
+        let update_installing = self.update_installing;
+        let update_outcome = self.update_outcome.as_ref().map(|outcome| {
+            (
+                outcome.newer,
+                outcome.release.tag_name.clone(),
+                outcome
+                    .release
+                    .body
+                    .as_deref()
+                    .map(|body| body.chars().take(400).collect::<String>()),
+            )
+        });
         let Some(state) = self.settings.as_mut() else {
             return;
         };
@@ -1695,6 +2073,95 @@ impl LweApp {
                         });
                 },
             );
+        });
+
+        ui.add_space(10.0);
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Updates");
+            ui.add_space(8.0);
+            theme::setting_row(
+                ui,
+                p,
+                "Check for updates automatically",
+                "Opt-in network check against GitHub releases (NFR-9). Off by default.",
+                |ui| {
+                    theme::toggle(ui, p, &mut current.updates_enabled);
+                },
+            );
+            theme::divider(ui, p);
+            theme::setting_row(
+                ui,
+                p,
+                "Update channel",
+                "Stable ignores prereleases; Beta includes release candidates.",
+                |ui| {
+                    egui::ComboBox::from_id_salt("updates_channel")
+                        .selected_text(current.updates_channel.as_str())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut current.updates_channel,
+                                UpdateChannel::Stable,
+                                "stable",
+                            );
+                            ui.selectable_value(
+                                &mut current.updates_channel,
+                                UpdateChannel::Beta,
+                                "beta",
+                            );
+                        });
+                },
+            );
+            theme::divider(ui, p);
+            ui.horizontal_wrapped(|ui| {
+                let idle = !update_checking && !update_installing;
+                if theme::primary_button_enabled(ui, p, idle, "Check now").clicked() {
+                    actions.push(Action::CheckUpdate);
+                }
+                if let Some((true, _, _)) = &update_outcome
+                    && theme::primary_button_enabled(ui, p, idle, "Download & install").clicked()
+                {
+                    actions.push(Action::InstallUpdate);
+                }
+                if update_checking {
+                    ui.spinner();
+                    ui.label(RichText::new("Checking...").color(p.muted));
+                } else if update_installing {
+                    ui.spinner();
+                    ui.label(RichText::new("Downloading installer...").color(p.muted));
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "Installed version: {} ({})",
+                    lwe_core::VERSION,
+                    lwe_core::RELEASE_TAG
+                ))
+                .size(12.0)
+                .color(p.muted),
+            );
+            if let Some((newer, tag, body)) = &update_outcome {
+                if *newer {
+                    ui.label(
+                        RichText::new(format!("Update available: {tag}"))
+                            .size(13.0)
+                            .color(p.accent),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("Up to date (latest release {tag})."))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                }
+                if *newer
+                    && let Some(body) = body
+                    && !body.trim().is_empty()
+                {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(body.trim()).size(12.0).color(p.muted));
+                }
+            }
         });
 
         let dirty = state.current != state.original;
@@ -1920,6 +2387,8 @@ impl App for LweApp {
         self.poll_ipc();
         self.poll_folder_pick();
         self.poll_scan(ctx);
+        self.poll_update(ctx);
+        self.poll_compress();
         self.handle_close_request(ctx);
         if self.hidden {
             // eframe force-shows the window after its first painted frame, so

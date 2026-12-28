@@ -53,6 +53,9 @@ $packageDir = Join-Path $root "target\package"
 $dist = Join-Path $root "dist"
 $featureList = @($Features | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 
+if (-not $Version -and $env:LWE_VERSION) {
+    $Version = $env:LWE_VERSION
+}
 if (-not $Version) {
     $cargo = Get-Content (Join-Path $root "Cargo.toml") -Raw
     if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
@@ -95,13 +98,14 @@ The CLI lwe.exe controls the running daemon:
   lwe doctor
 
 Video and AVIF decoding (including GUI thumbnails) run in-process through the
-bundled FFmpeg DLLs. No external ffmpeg.exe or ffprobe.exe installation is
-needed; keep the DLLs next to the exe files.
+bundled FFmpeg DLLs. The bundled ffmpeg.exe/ffprobe.exe power the Library
+compress & resize feature. No external FFmpeg installation is needed; keep the
+DLLs and tools next to the exe files.
 
 The GUI application lwe-gui.exe provides a native Rust interface for managing wallpaper settings:
-  - Library tab: folder picker, thumbnail grid (PNG/JPEG/WebP/video/AVIF), apply or delete files
+  - Library tab: folder picker, thumbnail grid (PNG/JPEG/WebP/video/AVIF), duplicate video section, compress & resize to monitor, apply or delete files
   - Monitors tab: per-monitor assignment
-  - Power & Media tab: edit power rules and media settings
+  - Power & Media tab: edit power rules, media settings, and opt-in update checks
   - Status tab: live daemon diagnostics
   - Drag-and-drop files or folders onto the window
   - Tray icon with Show window, Pause/Resume, Open config, Open config folder, Exit

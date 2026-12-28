@@ -180,6 +180,24 @@
   kehalusan animasi sidebar/page secara visual, cek tema terang/gelap/accent
   di Windows 11 bersih, native folder picker, dan OS drag-and-drop.
 
+## Library duplicates, compress & resize, updates (belum diverifikasi)
+
+- **Duplikat:** folder berisi klip yang sama dalam dua resolusi (misalnya
+  `clip.mp4` 4K dan `clip-1080p.mp4`) serta varian `ezgif.com-video-speed`.
+  Pastikan section **Duplicate videos** muncul, resolusi kecil di atas dan
+  resolusi besar di bawah, dan tile utama menampilkan `VIDEO WxH`.
+- **Compress & resize:** pilih satu video, pilih target satu monitor di combo
+  Library, klik **Compress & resize to WxH**. Pastikan file baru
+  `<nama>-WxH.mp4` muncul tanpa menimpa file asli, resolusinya sama dengan
+  monitor (letterbox bila aspek beda), dan library ter-rescan otomatis.
+  Memerlukan `ffmpeg` dengan encoder `libx264` di PATH atau `LWE_FFMPEG`.
+- **Update opt-in:** dengan `[updates] enabled = false` tidak ada request
+  jaringan saat GUI dibuka. Tombol **Check now** di Power & Media menampilkan
+  rilis terbaru; **Download & install** memverifikasi `SHA256SUMS.txt` lalu
+  menjalankan installer silent. Cek juga build tag `v*` menghasilkan nama
+  artifact `LWEngine-<versi-tag>-windows-x64-*` dan `lwe-gui` menampilkan
+  versi tag yang sama.
+
 ## Library watcher (2026-12-15)
 
 - Setup: config tes dengan satu folder library berisi 3 file media (a.png, b.mp4, real.mp4).

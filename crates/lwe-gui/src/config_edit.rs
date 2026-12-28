@@ -11,7 +11,7 @@
 
 use std::path::Path;
 
-use lwe_core::config::{Config, HwDecode};
+use lwe_core::config::{Config, HwDecode, UpdateChannel};
 use toml_edit::{Document, Item, Table, value};
 
 /// The settings shown on the Power & Media tab.
@@ -22,6 +22,8 @@ pub struct Settings {
     pub crossfade_ms: u32,
     pub max_height: u32,
     pub hw_decode: HwDecode,
+    pub updates_enabled: bool,
+    pub updates_channel: UpdateChannel,
 }
 
 impl Settings {
@@ -33,6 +35,8 @@ impl Settings {
             crossfade_ms: config.general.crossfade_ms,
             max_height: config.media.max_height,
             hw_decode: config.media.hw_decode,
+            updates_enabled: config.updates.enabled,
+            updates_channel: config.updates.channel,
         }
     }
 }
@@ -95,6 +99,10 @@ fn patch(text: &str, settings: &Settings) -> Result<String, String> {
     media["max_height"] = value(i64::from(settings.max_height));
     media["hw_decode"] = value(settings.hw_decode.as_str());
 
+    let updates = section(&mut document, "updates")?;
+    updates["enabled"] = value(settings.updates_enabled);
+    updates["channel"] = value(settings.updates_channel.as_str());
+
     Ok(document.to_string())
 }
 
@@ -146,6 +154,8 @@ unknown = "keep me"
             crossfade_ms: 250,
             max_height: 720,
             hw_decode: HwDecode::Off,
+            updates_enabled: true,
+            updates_channel: UpdateChannel::Beta,
         };
         let patched = patch(SAMPLE, &settings).expect("patch must succeed");
 
@@ -161,6 +171,8 @@ unknown = "keep me"
         assert_eq!(config.general.library, vec![PathBuf::from("C:/Wallpapers")]);
         assert_eq!(config.media.max_height, 720);
         assert_eq!(config.media.hw_decode, HwDecode::Off);
+        assert!(config.updates.enabled);
+        assert_eq!(config.updates.channel, UpdateChannel::Beta);
     }
 
     #[test]
@@ -171,6 +183,8 @@ unknown = "keep me"
             crossfade_ms: 400,
             max_height: 0,
             hw_decode: HwDecode::Auto,
+            updates_enabled: false,
+            updates_channel: UpdateChannel::Stable,
         };
         let patched = patch("", &settings).expect("patch must succeed");
         let config: Config = toml::from_str(&patched).expect("patched config must parse");
@@ -188,6 +202,8 @@ unknown = "keep me"
             crossfade_ms: 400,
             max_height: 1440,
             hw_decode: HwDecode::Auto,
+            updates_enabled: false,
+            updates_channel: UpdateChannel::Stable,
         };
         save(&path, &settings).expect("save must succeed");
 

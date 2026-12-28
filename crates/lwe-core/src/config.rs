@@ -293,6 +293,16 @@ pub enum UpdateChannel {
     Beta,
 }
 
+impl UpdateChannel {
+    /// Lowercase config value for this channel.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+}
+
 /// Optional update-checking preferences (disabled by default, NFR-9).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

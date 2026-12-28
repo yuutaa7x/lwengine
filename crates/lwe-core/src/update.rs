@@ -4,6 +4,10 @@
 //! Callers only perform network checks when `[updates] enabled = true` or when
 //! the user explicitly triggers an update check.
 
+use serde::Deserialize;
+
+use crate::config::UpdateChannel;
+
 /// Parse a `major.minor.patch` version string (with optional leading `v`).
 pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
     let trimmed = version.trim().strip_prefix('v').unwrap_or(version.trim());
@@ -41,9 +45,84 @@ pub fn expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
     })
 }
 
+/// One downloadable asset attached to a GitHub release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+/// Release metadata returned by the GitHub releases API.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Release {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl Release {
+    /// The Windows setup executable asset, if the release includes one.
+    pub fn setup_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name.ends_with("-setup.exe"))
+    }
+
+    /// The checksum manifest asset, if the release includes one.
+    pub fn sums_asset(&self) -> Option<&ReleaseAsset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name == "SHA256SUMS.txt")
+    }
+}
+
+/// Parse the JSON array returned by `GET /repos/.../releases`.
+pub fn parse_releases(json: &str) -> Result<Vec<Release>, String> {
+    serde_json::from_str(json).map_err(|error| format!("invalid release metadata: {error}"))
+}
+
+/// Pick the newest matching release for `channel`.
+///
+/// Drafts are ignored. The stable channel ignores prereleases; beta accepts
+/// both stable and prerelease versions.
+pub fn pick_release(releases: &[Release], channel: UpdateChannel) -> Option<&Release> {
+    releases
+        .iter()
+        .filter(|release| !release.draft && (channel == UpdateChannel::Beta || !release.prerelease))
+        .max_by_key(|release| parse_semver(&release.tag_name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RELEASES: &str = r#"[
+        {
+            "tag_name": "v0.9.55",
+            "name": "v0.9.55",
+            "body": "notes",
+            "prerelease": false,
+            "draft": false,
+            "assets": [
+                {"name": "LWEngine-0.9.55-windows-x64-setup.exe", "browser_download_url": "https://example.test/setup.exe"},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.test/SHA256SUMS.txt"}
+            ]
+        },
+        {
+            "tag_name": "v0.9.56-rc1",
+            "prerelease": true,
+            "draft": false,
+            "assets": []
+        }
+    ]"#;
 
     #[test]
     fn compares_semver_with_or_without_v_prefix() {
@@ -63,5 +142,21 @@ mod tests {
             Some(hash)
         );
         assert!(expected_sha256(&sums, "other.exe").is_none());
+    }
+
+    #[test]
+    fn parses_releases_and_finds_assets() {
+        let releases = parse_releases(RELEASES).expect("sample JSON must parse");
+        let stable = pick_release(&releases, UpdateChannel::Stable).expect("stable release");
+        assert_eq!(stable.tag_name, "v0.9.55");
+        assert_eq!(
+            stable.setup_asset().map(|asset| asset.name.as_str()),
+            Some("LWEngine-0.9.55-windows-x64-setup.exe")
+        );
+        assert!(stable.sums_asset().is_some());
+
+        let beta = pick_release(&releases, UpdateChannel::Beta).expect("beta release");
+        assert_eq!(beta.tag_name, "v0.9.56-rc1");
+        assert!(is_newer_version("0.9.55", &beta.tag_name));
     }
 }

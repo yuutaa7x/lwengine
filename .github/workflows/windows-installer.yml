@@ -16,6 +16,8 @@ jobs:
   package-windows:
     name: Build and release Windows ZIP & Setup EXE
     runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v4
 

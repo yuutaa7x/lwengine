@@ -43,6 +43,11 @@ toml = "0.8"
 wgpu = "24"
 winit = "0.30"
 
+# Local patch: blocklist clang 21+ __tile1024i types in ffmpeg-sys-next's
+# build.rs (see AGENTS.md pitfalls). Drop once upstream fixes it.
+[patch.crates-io]
+ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next" }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 

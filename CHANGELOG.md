@@ -10,7 +10,8 @@ All entries here are under `Unreleased` until they land on `main`.
   backends land. Fixed the rustfmt and clippy issues that failed CI.
 - Pushing a `v*` tag now builds the portable ZIP, setup EXE, and
   `SHA256SUMS.txt` in `.github/workflows/windows-installer.yml` and publishes
-  them directly to the GitHub release for that tag.
+  them directly to the GitHub release for that tag. The release build uses the
+  vendored `ffmpeg-sys-next` patch for clang 21+ AVX-512 headers.
 
 ### WacOS live backdrop support and fullscreen pause fix
 

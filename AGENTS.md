@@ -362,7 +362,7 @@ A task is done when all of the following are true:
 **Media**
 
 - `ffmpeg-next` links against system libraries; build failures usually mean headers or pkg-config paths. Document the requirement and keep `video-ffmpeg` optional so the workspace builds without it.
-- Building with `video-ffmpeg` needs `clang` (for bindgen) and FFmpeg dev libraries. On Windows use MSYS2 (`mingw-w64-x86_64-ffmpeg`, `mingw-w64-x86_64-clang`) and set `PATH`/`PKG_CONFIG_PATH`/`LIBCLANG_PATH`. Recent clang (21+) generates an invalid `__tile1024i_str` binding from its AVX-512 headers; blocklist `__tile1024i` and `__tile1024i_str` in `ffmpeg-sys-next`'s `build.rs` until upstream fixes it.
+- Building with `video-ffmpeg` needs `clang` (for bindgen) and FFmpeg dev libraries. On Windows use MSYS2 (`mingw-w64-x86_64-ffmpeg`, `mingw-w64-x86_64-clang`) and set `PATH`/`PKG_CONFIG_PATH`/`LIBCLANG_PATH`. Recent clang (21+) generates an invalid `__tile1024i_str` binding from its AVX-512 headers; `ffmpeg-sys-next` is patched in `vendor/ffmpeg-sys-next/build.rs` via `[patch.crates-io]` to blocklist `__tile1024i` and `__tile1024i_str` until upstream fixes it.
 - Decoded frames often have non-tight strides and non-sRGB formats. Copy into a known layout before upload; account for row padding.
 - Variable-frame-rate video breaks naive "fps" pacing — use presentation timestamps.
 

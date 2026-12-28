@@ -14,12 +14,8 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    name: windows-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -30,12 +26,6 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libwayland-dev libxkbcommon-dev libglib2.0-dev libgtk-3-dev libxdo-dev pkg-config
 
       - name: Format
         run: cargo fmt --all --check

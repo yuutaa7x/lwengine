@@ -115,7 +115,7 @@ pub fn extract(archive: &Path, cache_dir: &Path) -> Result<ExtractedPackage, Pac
         )));
     }
 
-    let manifest = read_manifest(&mut zip, archive).map_err(&invalid)?;
+    let manifest = read_manifest(&mut zip, archive).map_err(invalid)?;
     validate_entry_name(&manifest.entry)
         .map_err(|reason| invalid(format!("manifest entry: {reason}")))?;
     if !zip_has_entry(&mut zip, &manifest.entry) {

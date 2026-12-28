@@ -639,7 +639,7 @@ Detail di `docs/manual-qa.md`.
 | NFR-10 | Determinisme | Tanpa `sleep` tetap; pacing dari `Instant`/vblank | ✅ arsitektur | Pacing dari `Instant` dan timestamp presentasi, tanpa akumulasi `sleep(1.0/fps)`. |
 | NFR-11 | Observability | `tracing` terstruktur, rotasi log 5×2 MB, `RUST_LOG` | ✅ ada | Terpasang dan dipakai; tidak diukur. |
 | NFR-12 | Aksesibilitas config | Field tak dikenal tidak menggagalkan parsing | ✅ ada tes | `config::tests::unknown_fields_are_tolerated`; nilai tak dikenal tetap ditolak dengan pesan yang menyebut field-nya. |
-| NFR-13 | Portabilitas build | `cargo check` untuk ketiga target di CI | ⏳ sebagian | CI menjalankan fmt, clippy, test, dan build secara native di `windows-latest` dan `ubuntu-latest`, tanpa `--target` silang dan tanpa feature `backend-x11`/`backend-wayland` (backend belum ada). Tiga target penuh baru bisa dicek setelah M5/M6. |
+| NFR-13 | Portabilitas build | `cargo check` untuk ketiga target di CI | ⏳ sebagian | CI menjalankan fmt, clippy, test, dan build secara native di `windows-latest`; CI Linux ditunda sampai backend X11/Wayland ada, tanpa `--target` silang dan tanpa feature `backend-x11`/`backend-wayland` (backend belum ada). Tiga target penuh baru bisa dicek setelah M5/M6. |
 
 ### Ringkasan singkat
 

@@ -4,6 +4,14 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ## Unreleased
 
+### CI and release automation
+
+- CI now runs on Windows only; Linux CI is deferred until the X11/Wayland
+  backends land. Fixed the rustfmt and clippy issues that failed CI.
+- Pushing a `v*` tag now builds the portable ZIP, setup EXE, and
+  `SHA256SUMS.txt` in `.github/workflows/windows-installer.yml` and publishes
+  them directly to the GitHub release for that tag.
+
 ### WacOS live backdrop support and fullscreen pause fix
 
 - Added a cross-process frame tap (ADR-0012): two named D3D11 BGRA8 shared

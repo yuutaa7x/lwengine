@@ -165,10 +165,13 @@ cargo check -p lwe-platform --target x86_64-unknown-linux-gnu
 cargo deny check
 ```
 
-CI runs on Windows and Linux (`.github/workflows/ci.yml`): format, clippy with
-`-D warnings`, tests, and build. GPU-dependent tests must be skippable via
+CI runs on Windows (`.github/workflows/ci.yml`): format, clippy with
+`-D warnings`, tests, and build. Linux CI is deferred until the X11/Wayland
+backends land. GPU-dependent tests must be skippable via
 `LWE_SKIP_GPU_TESTS=1` and must have a software fallback (lavapipe/Vulkan) where
-feasible.
+feasible. Pushing a `v*` tag runs `.github/workflows/windows-installer.yml`,
+which builds the portable ZIP and setup EXE and publishes them to the GitHub
+release for that tag.
 
 **Toolchain notes**
 

@@ -19,7 +19,10 @@ pub use gpu::Gpu;
 pub use gradient::Gradient;
 pub use offscreen::Offscreen;
 pub use renderer::Renderer;
-pub use shader::{BUILTIN_PLASMA, ImageWallpaper, ShaderWallpaper, builtin_shader, validate_wgsl};
+pub use shader::{
+    BUILTIN_PLASMA, ImageWallpaper, MultiPassShader, ShaderTextureInput, ShaderWallpaper,
+    builtin_shader, validate_wgsl,
+};
 pub use video::{Nv12Planes, YuvWallpaper};
 
 /// Errors from GPU initialization or rendering.

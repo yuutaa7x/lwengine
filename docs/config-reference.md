@@ -70,6 +70,15 @@ wallpaper = "image:fallback.jpg"
 | `max_height` | integer 0 atau 240–8192 | `0` | Tinggi maksimum hasil decode gambar/video (FR-2.9). `0` = setinggi monitor. Nilai di antara 1 dan 239 ditolak. |
 | `hw_decode` | `"auto"` \| `"off"` | `"auto"` | `auto` mencoba decoder GPU (D3D11VA/D3D12VA) lalu jatuh ke software bila file/driver tidak mendukung. `off` selalu decode di CPU. |
 
+## `[updates]`
+
+Pengaturan kanal pembaruan opsional (opt-in, lihat ADR-0013). Default tidak melakukan koneksi jaringan apa pun (NFR-9).
+
+| Field | Tipe | Default | Keterangan |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Mengizinkan pengecekan pembaruan eksplisit saat `true`. |
+| `channel` | `"stable"` \| `"beta"` | `"stable"` | Kanal rilis yang diikuti saat `enabled = true`. |
+
 ## `[monitor."<ID>"]`
 
 Satu tabel per monitor. ID monitor stabil (hash EDID + connector), bukan index;

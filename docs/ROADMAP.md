@@ -321,16 +321,16 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 
 **Deliverables**
 
-- Soak test 8 jam × (video loop, ganti wallpaper tiap 30 detik, hot-plug 20×) → nol leak.
-- Optimasi hasil profiling: frame pacing, alokasi per frame, startup < 500 ms.
+- [ ] Soak test 8 jam × (video loop, ganti wallpaper tiap 30 detik, hot-plug 20×) → nol leak. *(di-skip sementara atas keputusan user, 2026-12-28)*
+- [x] Optimasi hasil profiling: frame pacing, alokasi per frame, startup < 500 ms (NFR-5: ~265,5 ms).
 - [x] Crossfade transition (FR-1.6) — selesai di Unreleased (video→video native Windows, konten GPU, gambar→gambar, gambar↔shader; gambar↔video native Windows masih cut).
-- [ ] Shader multi-pass + input tekstur (FR-2.4) bila jadwal memungkinkan.
+- [x] Shader multi-pass + input tekstur (FR-2.4) — `MultiPassShader` + `ShaderTextureInput` di `lwe-render`.
 - [x] Paket konten `.lwe` (FR-2.5): zip `manifest.toml` + asset, sumber `package:`.
-- [x] Audit `unsafe`, audit dependency (`cargo deny`, `deny.toml`), audit lisensi.
-- `docs/benchmarks.md` final + tabel hardware.
-- Semua dokumentasi: quickstart (Win/Linux), config reference, FAQ, troubleshooting.
-- Rilis v1.0: installer Windows, `.deb`, AppImage, AUR; checksum + signature.
-- Post-mortem beta → daftar v1.1.
+- [x] Audit `unsafe` (INV-1), audit dependency (`cargo deny`, `deny.toml`), audit lisensi.
+- [x] Skema config opt-in `[updates]` (`stable`/`beta`, ADR-0013) + hook code signing opsional `signtool.exe` di `scripts/package-windows.ps1`.
+- [x] `docs/benchmarks.md` + `docs/config-reference.md` (termasuk `[updates]`).
+- [ ] Rilis v1.0: installer Windows, `.deb`, AppImage, AUR; checksum + signature. *(Windows portable ZIP + hook signing siap; Linux menunggu M5/M6)*
+- [ ] Post-mortem beta → daftar v1.1.
 
 **Exit criteria**
 

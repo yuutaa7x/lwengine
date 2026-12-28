@@ -43,6 +43,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::{Interface, s};
 
+use super::frame_tap::Win32FrameTap;
+
 use crate::{PlatformError, VideoNv12Frame, VideoTextureFrame};
 
 struct D3D11Context {
@@ -252,6 +254,7 @@ impl Win32VideoPresenter {
         hwnd: HWND,
         output_size: (u32, u32),
         frame: VideoNv12Frame<'_>,
+        tap: Option<&mut Win32FrameTap>,
     ) -> Result<(), PlatformError> {
         if output_size.0 == 0 || output_size.1 == 0 || frame.width == 0 || frame.height == 0 {
             return Ok(());
@@ -273,7 +276,7 @@ impl Win32VideoPresenter {
             .clone()
             .ok_or_else(|| PlatformError::Other("D3D11 video input view missing".to_owned()))?;
         upload_nv12(d3d, surface, &frame)?;
-        present_frame(d3d, surface, &input_view, (w, h), fit)
+        present_frame(d3d, surface, &input_view, (w, h), fit, tap)
     }
 
     pub(super) fn present_texture(
@@ -282,6 +285,7 @@ impl Win32VideoPresenter {
         hwnd: HWND,
         output_size: (u32, u32),
         frame: VideoTextureFrame,
+        tap: Option<&mut Win32FrameTap>,
     ) -> Result<(), PlatformError> {
         if output_size.0 == 0
             || output_size.1 == 0
@@ -333,7 +337,7 @@ impl Win32VideoPresenter {
         // holding them kept a view on a pool texture the decode worker may
         // already have returned to FFmpeg (see HELD_TEXTURE_FRAMES in
         // lwe-media). The swapchain already copied the result at Present.
-        let result = present_frame(d3d, surface, &input_view, (w, h), fit);
+        let result = present_frame(d3d, surface, &input_view, (w, h), fit, tap);
         surface.input_view = None;
         surface.view_texture = None;
         result
@@ -904,6 +908,7 @@ fn present_frame(
     input_view: &ID3D11VideoProcessorInputView,
     frame_size: (u32, u32),
     fit: Fit,
+    mut tap: Option<&mut Win32FrameTap>,
 ) -> Result<(), PlatformError> {
     let need_new = surface.fade.is_some();
     ensure_output_views(d3d, surface, need_new)?;
@@ -935,7 +940,10 @@ fn present_frame(
             blend_to_backbuffer(d3d, surface, factor)
         })();
         match blended {
-            Ok(()) => return present_swapchain(surface),
+            Ok(()) => {
+                capture_tap(tap.as_deref_mut(), d3d, surface);
+                return present_swapchain(surface);
+            }
             Err(error) => {
                 // A crossfade is cosmetic: fall back to a hard cut, never fail
                 // the video frame because of it.
@@ -962,7 +970,26 @@ fn present_frame(
     // format; CopyResource copies the whole surface and neither texture has an
     // outstanding reference at this point.
     unsafe { d3d.context.CopyResource(&back_buffer, last_frame) };
+    capture_tap(tap, d3d, surface);
     present_swapchain(surface)
+}
+
+/// Mirror the presented back buffer into the cross-process frame tap, when one
+/// is attached. A failure only hides the live backdrop; it never fails a video
+/// frame.
+fn capture_tap(tap: Option<&mut Win32FrameTap>, d3d: &D3D11Context, surface: &SurfacePresenter) {
+    let Some(tap) = tap else {
+        return;
+    };
+    // SAFETY: swapchain buffer 0 is the current back buffer.
+    let back_buffer: ID3D11Texture2D = match unsafe { surface.swapchain.GetBuffer(0) } {
+        Ok(back_buffer) => back_buffer,
+        Err(error) => {
+            tracing::debug!(%error, "frame tap could not read the video back buffer");
+            return;
+        }
+    };
+    tap.capture_from_device(&d3d.device, &d3d.context, &back_buffer);
 }
 
 fn present_swapchain(surface: &SurfacePresenter) -> Result<(), PlatformError> {

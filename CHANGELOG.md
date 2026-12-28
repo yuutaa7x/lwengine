@@ -4,6 +4,19 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ## Unreleased
 
+### WacOS live backdrop support and fullscreen pause fix
+
+- Added a cross-process frame tap (ADR-0012): two named D3D11 BGRA8 shared
+  textures plus a named sequence mapping (`Local\LWEngine.FrameTap.v1`). The
+  wgpu renderer imports both slots on DX12 and copies each presented frame
+  before `Present`; the native D3D11 video presenter mirrors its back buffer
+  into the same ring. WacOS can draw the live wallpaper as a backdrop layer
+  and falls back when LWEngine pauses, detaches, or closes.
+- Fullscreen pause detection no longer treats WacOS desktop windows
+  (`SequoiaMesa*`) or desktop shell windows (`Progman`, `WorkerW`,
+  `Shell_TrayWnd`) as a fullscreen application, so LWEngine keeps playing
+  while WacOS is the active desktop.
+
 ### GUI: Fluent settings rework and tray menu (FR-5.5, FR-5.6)
 
 - Reworked `lwe-gui` into a Windows 11 Settings-style Fluent window: left

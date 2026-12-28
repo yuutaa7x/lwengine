@@ -277,6 +277,19 @@ fn install_content(target: &mut Target, content: Content, crossfade: Duration) {
     target.dirty = true;
 }
 
+/// Imported double-buffered frame tap shared with WacOS.
+#[derive(Debug)]
+struct FrameTapBinding {
+    key: u64,
+    width: u32,
+    height: u32,
+    slots: [wgpu::Texture; 2],
+    /// Sequence the next copy should use; slot is `desired_seq % 2`.
+    desired_seq: u64,
+    /// Set after the copy was queued for `desired_seq` this frame.
+    copied: Option<u64>,
+}
+
 /// A monitor surface plus its current content.
 #[derive(Debug)]
 struct Target {
@@ -307,6 +320,8 @@ pub struct Renderer {
     presented: u64,
     /// Crossfade duration between contents (FR-1.6); zero disables it.
     crossfade: Duration,
+    /// Cross-process frame tap ring, when the platform publishes one.
+    frame_tap: Option<FrameTapBinding>,
 }
 
 impl Renderer {
@@ -426,6 +441,7 @@ impl Renderer {
             timer,
             presented: 0,
             crossfade: Duration::ZERO,
+            frame_tap: None,
         })
     }
 
@@ -447,8 +463,10 @@ impl Renderer {
         // the current adapter cannot present to the new surface.
         if self.gpu.ensure_device(&surface)? {
             reset_targets(&self.gpu, &mut self.targets);
-            // The device (and with it the timestamp query set) was replaced.
+            // The device (and with it the timestamp query set and imported
+            // frame tap textures) was replaced.
             self.timer = FrameTimer::new(self.gpu.device(), self.gpu.queue());
+            self.frame_tap = None;
         }
 
         let config = configure_surface(self.gpu.adapter(), &surface, window.size())?;
@@ -474,10 +492,70 @@ impl Renderer {
     /// Drop the surface for `key` (must happen before the window is destroyed).
     pub fn detach(&mut self, key: u64) {
         self.targets.remove(&key);
+        if self.frame_tap.as_ref().is_some_and(|tap| tap.key == key) {
+            self.frame_tap = None;
+        }
     }
 
     pub fn detach_all(&mut self) {
         self.targets.clear();
+        self.frame_tap = None;
+    }
+
+    /// Import both named BGRA8 slots of the cross-process frame tap for `key`.
+    pub fn set_frame_tap(
+        &mut self,
+        key: u64,
+        width: u32,
+        height: u32,
+        slot_names: [&str; 2],
+    ) -> Result<(), RenderError> {
+        if let Some(existing) = self.frame_tap.as_ref()
+            && existing.key == key
+            && existing.width == width
+            && existing.height == height
+        {
+            return Ok(());
+        }
+        let first = crate::shared::import_named_shared_bgra_texture(
+            self.gpu.device(),
+            width,
+            height,
+            slot_names[0],
+        )?;
+        let second = crate::shared::import_named_shared_bgra_texture(
+            self.gpu.device(),
+            width,
+            height,
+            slot_names[1],
+        )?;
+        self.frame_tap = Some(FrameTapBinding {
+            key,
+            width,
+            height,
+            slots: [first, second],
+            desired_seq: 0,
+            copied: None,
+        });
+        Ok(())
+    }
+
+    /// Detach the frame tap without touching the shared textures.
+    pub fn clear_frame_tap(&mut self) {
+        self.frame_tap = None;
+    }
+
+    /// Set the monotonically increasing sequence for the next frame copy.
+    pub fn set_frame_tap_sequence(&mut self, sequence: u64) {
+        if let Some(tap) = self.frame_tap.as_mut() {
+            tap.desired_seq = sequence;
+            tap.copied = None;
+        }
+    }
+
+    /// Take the sequence copied since the last call, if any.
+    pub fn take_frame_tap_copied(&mut self) -> Option<u64> {
+        self.frame_tap.as_mut().and_then(|tap| tap.copied.take())
     }
 
     /// Set the crossfade duration used from now on (FR-1.6).
@@ -516,6 +594,7 @@ impl Renderer {
         }
         let had_device = self.gpu.has_device();
         self.targets.clear();
+        self.frame_tap = None;
         self.timer = None;
         self.gpu.release_device();
         if had_device {
@@ -912,6 +991,14 @@ impl Renderer {
                 timer.as_mut(),
             );
             layers.composite(self.gpu.device(), self.gpu.queue(), factor, &view);
+            copy_to_frame_tap(
+                &self.gpu,
+                &mut self.frame_tap,
+                key,
+                &output.texture,
+                size,
+                format,
+            );
             output.present();
             self.presented += 1;
             self.timer = timer;
@@ -930,6 +1017,14 @@ impl Renderer {
             started,
             size,
             timer.as_mut(),
+        );
+        copy_to_frame_tap(
+            &self.gpu,
+            &mut self.frame_tap,
+            key,
+            &output.texture,
+            size,
+            format,
         );
         output.present();
         self.presented += 1;
@@ -958,6 +1053,61 @@ impl Renderer {
             }
         }
     }
+}
+
+/// Queue a copy of the presented frame into the alternate frame tap slot.
+///
+/// Runs after the content draw was submitted and before `present`, so the copy
+/// sees the finished surface frame. `copied` is only set when a copy was really
+/// queued; the daemon publishes that sequence only then.
+fn copy_to_frame_tap(
+    gpu: &Gpu,
+    tap: &mut Option<FrameTapBinding>,
+    key: u64,
+    source: &wgpu::Texture,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+) {
+    let Some(tap) = tap.as_mut() else {
+        return;
+    };
+    if tap.key != key || tap.width != size.0 || tap.height != size.1 {
+        return;
+    }
+    // The tap stores BGRA8 bytes; copies may differ only in sRGB-ness.
+    if format.remove_srgb_suffix() != wgpu::TextureFormat::Bgra8Unorm {
+        return;
+    }
+    let Some(sequence) = (tap.desired_seq != 0).then_some(tap.desired_seq) else {
+        return;
+    };
+    let slot = &tap.slots[(sequence % 2) as usize];
+    let mut encoder = gpu
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("frame_tap.copy"),
+        });
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: source,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: slot,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+    );
+    gpu.queue().submit(Some(encoder.finish()));
+    tap.copied = Some(sequence);
 }
 
 /// Crossfade progress in `[0, 1]` for `elapsed / duration` (FR-1.6).
@@ -1025,7 +1175,7 @@ fn configure_surface(
             .unwrap_or(wgpu::PresentMode::AutoVsync)
     };
     Ok(wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         format,
         width: size.0.max(1),
         height: size.1.max(1),

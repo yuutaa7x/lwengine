@@ -627,6 +627,10 @@ pub fn run(
         startup_ms: None,
         pending_loads: 0,
         waker,
+        frame_tap_key: None,
+        frame_tap_size: (0, 0),
+        video_tap: None,
+        frame_tap_retry_at: Instant::now(),
     };
 
     state
@@ -668,7 +672,9 @@ pub fn run(
         if !state.paused {
             state.tick_videos();
             state.tick_playlists();
+            state.prepare_frame_tap();
             state.renderer.render_all();
+            state.finish_frame_tap();
             state.finish_still_transitions();
             if state.renderer.presented_frames() > 0 {
                 // The first frame the GPU put on a surface is the video and
@@ -715,6 +721,8 @@ pub fn run(
         }
     }
 
+    state.backend.clear_frame_tap();
+    state.video_tap = None;
     state.renderer.detach_all();
     state.backend.release_video_presenter(None);
     for (_, handle) in std::mem::take(&mut state.attached) {
@@ -789,6 +797,14 @@ struct State {
     startup_ms: Option<f32>,
     /// Signalled when a load finishes, so the loop stops sleeping.
     waker: Waker,
+    /// Target key currently bound to the cross-process frame tap.
+    frame_tap_key: Option<u64>,
+    /// Size of the active frame tap, for resize detection.
+    frame_tap_size: (u32, u32),
+    /// Monitor whose native video presenter owns the frame tap.
+    video_tap: Option<MonitorId>,
+    /// Next time a failed native frame tap creation may be retried.
+    frame_tap_retry_at: Instant,
 }
 
 struct Cached {
@@ -1217,6 +1233,10 @@ impl State {
                     self.release_gpu_if_unused();
                 }
                 DisplayEvent::MonitorChanged(monitor) => {
+                    self.backend.clear_frame_tap();
+                    self.frame_tap_key = None;
+                    self.video_tap = None;
+                    self.frame_tap_size = (0, 0);
                     if let Some(handle) = self.attached.get(&monitor.id).copied() {
                         let _ = self.backend.resize_surface(handle, monitor.size_px);
                         if self.renderer.has_target(handle.0) {
@@ -1238,6 +1258,10 @@ impl State {
     }
 
     fn rebuild(&mut self) {
+        self.backend.clear_frame_tap();
+        self.frame_tap_key = None;
+        self.video_tap = None;
+        self.frame_tap_size = (0, 0);
         self.backend.release_video_presenter(None);
         self.renderer.detach_all();
         for (_, handle) in std::mem::take(&mut self.attached) {
@@ -1371,8 +1395,135 @@ impl State {
     /// Release the GPU device when no monitor has active GPU content or an
     /// active video stream waiting for its first frame.
     fn release_gpu_if_unused(&mut self) {
-        if self.videos.is_empty() {
-            self.renderer.release_gpu_if_idle();
+        if self.videos.is_empty() && self.renderer.release_gpu_if_idle() {
+            self.frame_tap_key = None;
+            self.video_tap = None;
+            self.backend.clear_frame_tap();
+        }
+    }
+
+    /// Bind the frame tap to the first target with GPU content, or refresh its
+    /// sequence before a render pass.
+    fn prepare_frame_tap(&mut self) {
+        let key = self
+            .frame_tap_key
+            .filter(|key| self.renderer.has_content(*key))
+            .or_else(|| {
+                self.attached
+                    .values()
+                    .map(|handle| handle.0)
+                    .find(|key| self.renderer.has_content(*key))
+            });
+        let Some(key) = key else {
+            // Native video presents outside wgpu and publishes its own frames.
+            // It still needs a tap created at the monitor size so the presenter
+            // can copy each presented frame into the shared ring.
+            if self.videos.is_empty() {
+                if self.video_tap.take().is_some() || self.frame_tap_size != (0, 0) {
+                    self.frame_tap_size = (0, 0);
+                    self.backend.clear_frame_tap();
+                }
+                return;
+            }
+            if self
+                .video_tap
+                .as_ref()
+                .is_some_and(|monitor| self.videos.contains_key(monitor))
+            {
+                return;
+            }
+            if Instant::now() < self.frame_tap_retry_at {
+                return;
+            }
+            let target = self
+                .videos
+                .keys()
+                .find(|monitor| self.attached.contains_key(*monitor))
+                .and_then(|monitor| {
+                    let id = monitor.clone();
+                    self.backend
+                        .monitors()
+                        .ok()?
+                        .into_iter()
+                        .find(|info| info.id == id)
+                        .map(|info| (id, info.size_px))
+                });
+            let Some((monitor, size)) = target else {
+                return;
+            };
+            match self.backend.create_frame_tap(size.0, size.1) {
+                Ok(Some(info)) => {
+                    tracing::info!(
+                        monitor = %monitor,
+                        width = size.0,
+                        height = size.1,
+                        slots = ?info.slot_names,
+                        "native video frame tap bound"
+                    );
+                    self.frame_tap_key = None;
+                    self.frame_tap_size = size;
+                    self.video_tap = Some(monitor);
+                }
+                Ok(None) => {
+                    self.frame_tap_retry_at = Instant::now() + Duration::from_secs(1);
+                    tracing::warn!(
+                        width = size.0,
+                        height = size.1,
+                        "native video frame tap unavailable"
+                    );
+                }
+                Err(error) => {
+                    self.frame_tap_retry_at = Instant::now() + Duration::from_secs(1);
+                    tracing::warn!(%error, "could not create the shared frame tap");
+                }
+            }
+            return;
+        };
+        self.video_tap = None;
+        let Some(size) = self.renderer.target_size(key) else {
+            return;
+        };
+        if self.frame_tap_key != Some(key) || self.frame_tap_size != size {
+            if self.frame_tap_size != size {
+                self.backend.clear_frame_tap();
+            }
+            match self.backend.create_frame_tap(size.0, size.1) {
+                Ok(Some(info)) => {
+                    let names = [info.slot_names[0].as_str(), info.slot_names[1].as_str()];
+                    match self.renderer.set_frame_tap(key, size.0, size.1, names) {
+                        Ok(()) => {
+                            self.frame_tap_key = Some(key);
+                            self.frame_tap_size = size;
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "could not import the shared frame tap");
+                            self.renderer.clear_frame_tap();
+                            self.backend.clear_frame_tap();
+                            self.frame_tap_key = None;
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.frame_tap_key = None;
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not create the shared frame tap");
+                    self.backend.clear_frame_tap();
+                    self.frame_tap_key = None;
+                    return;
+                }
+            }
+        }
+        let next = self.backend.frame_tap_sequence() + 1;
+        self.renderer.set_frame_tap_sequence(next);
+    }
+
+    /// Publish the frame sequence the renderer actually copied this pass.
+    fn finish_frame_tap(&mut self) {
+        if let Some(sequence) = self.renderer.take_frame_tap_copied() {
+            self.backend.publish_frame_tap(sequence);
         }
     }
 
@@ -1690,6 +1841,10 @@ impl State {
         tracing::info!(paused, ?reason, "rendering state changed");
         if paused {
             self.pending_still.clear();
+            self.backend.clear_frame_tap();
+            self.frame_tap_key = None;
+            self.video_tap = None;
+            self.frame_tap_size = (0, 0);
             for monitor in self.attached.keys().cloned().collect::<Vec<_>>() {
                 self.release_video_presenter_for(&monitor);
             }

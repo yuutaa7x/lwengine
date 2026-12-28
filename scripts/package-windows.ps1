@@ -16,8 +16,36 @@ param(
     [switch]$SkipBundle,
     [switch]$SkipInstaller,
     [string]$MinGW = "C:\msys64\mingw64\bin",
-    [string[]]$Features = @("video-ffmpeg")
+    [string[]]$Features = @("video-ffmpeg"),
+    [string]$SignCertPath = $env:LWE_SIGN_CERT,
+    [string]$SignPassword = $env:LWE_SIGN_PASSWORD,
+    [string]$SignThumbprint = $env:LWE_SIGN_THUMBPRINT,
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
+
+function Invoke-CodeSign {
+    param([string[]]$Paths)
+    if (-not $SignCertPath -and -not $SignThumbprint) { return }
+    $signtool = Get-Command signtool -ErrorAction SilentlyContinue
+    if (-not $signtool) {
+        Write-Warning "signtool.exe not found; skipping Authenticode signing."
+        return
+    }
+    foreach ($path in $Paths) {
+        if (-not (Test-Path $path)) { continue }
+        $args = @("sign", "/fd", "SHA256", "/tr", $TimestampUrl, "/td", "SHA256")
+        if ($SignCertPath) {
+            $args += @("/f", $SignCertPath)
+            if ($SignPassword) { $args += @("/p", $SignPassword) }
+        } else {
+            $args += @("/sha1", $SignThumbprint)
+        }
+        $args += $path
+        & $signtool.Source @args
+        if ($LASTEXITCODE -ne 0) { throw "signtool failed for $path with exit code $LASTEXITCODE" }
+        "signed: $path"
+    }
+}
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
@@ -46,6 +74,8 @@ foreach ($exe in @("lwed.exe", "lwe.exe", "lwe-gui.exe")) {
 }
 
 New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+
+Invoke-CodeSign -Paths @("lwed.exe", "lwe.exe", "lwe-gui.exe" | ForEach-Object { Join-Path $dist $_ })
 
 # Portable ZIP: lwed.exe, lwe.exe, their DLLs, plus a short README.
 $portableName = "LWEngine-$Version-windows-x64-portable.zip"
@@ -108,6 +138,7 @@ $iss = Join-Path $root "packaging\windows\lwengine.iss"
 & $iscc "/DAppVersion=$Version" $iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 $installerPath = Join-Path $packageDir "LWEngine-$Version-windows-x64-setup.exe"
+Invoke-CodeSign -Paths @($installerPath)
 "installer EXE: $installerPath"
 
 # Beta channel: publish SHA-256 hashes next to the artifacts so users can

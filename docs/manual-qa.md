@@ -1,3 +1,17 @@
+## WacOS live backdrop and frame tap (2026-12-18)
+
+- **Unit coverage:** `lwe-platform` tests verify the tap header is 32 bytes
+  with `seq` at offset 24 and that the two slot names are distinct session-local
+  names. `cargo test --workspace` covers these in the standard run.
+- **Named handles / double buffer:** manual check still needed with WacOS
+  running on Windows: start `lwed` with a shader or video wallpaper, confirm
+  WacOS glass panels show the moving wallpaper, and confirm closing `lwed`
+  returns WacOS to the static Windows wallpaper within the stale timeout.
+- **Fullscreen policy:** with WacOS as the active foreground desktop, `lwed`
+  must not report `QUNS_BUSY` fullscreen pause; a real fullscreen app or game
+  must still pause playback. Needs a human at the desktop to confirm both
+  cases.
+
 ### Stop rendering when it's paused (NFR-2 + NFR-4)
 
 - **What was happening**: Pausing a video daemon kept uploading frames through the GPU

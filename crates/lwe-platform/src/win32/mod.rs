@@ -14,6 +14,7 @@
 //! checks the parent chain periodically and reports [`DisplayEvent::ShellRestarted`]
 //! so the daemon can rebuild surfaces instead of leaking dead ones.
 
+mod frame_tap;
 pub mod gui;
 mod video;
 
@@ -33,11 +34,11 @@ use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
     RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
 };
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HBRUSH, HDC,
-    HMONITOR, MONITORINFO, MONITORINFOEXW,
+    HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
@@ -48,6 +49,9 @@ use windows::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
     WTSQuerySessionInformationW, WTSSessionInfoEx,
 };
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
@@ -57,19 +61,21 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetParent,
-    GetWindowRect, IsWindow, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, RegisterClassW,
-    SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetParent, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WNDCLASS_STYLES,
-    WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetClientRect, GetForegroundWindow, GetParent, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, IsZoomed, MSG, PBT_POWERSETTINGCHANGE, PM_REMOVE,
+    PeekMessageW, RegisterClassW, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetParent,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_DISPLAYCHANGE,
+    WM_POWERBROADCAST, WNDCLASS_STYLES, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use super::{
-    BackendCapabilities, DisplayBackend, DisplayEvent, MonitorId, MonitorInfo, PlatformError,
-    SurfaceHandle,
+    BackendCapabilities, DisplayBackend, DisplayEvent, FrameTap, MonitorId, MonitorInfo,
+    PlatformError, SurfaceHandle,
 };
 
 /// Broadcast message that asks Explorer to re-parent `SHELLDLL_DefView` and
@@ -194,6 +200,10 @@ pub struct Win32Backend {
     /// Power-setting notification for the display state (one per backend).
     display_notify: Option<HPOWERNOTIFY>,
     video_presenter: video::Win32VideoPresenter,
+    /// Cross-process BGRA frame tap, created on demand by the daemon.
+    frame_tap: Option<frame_tap::Win32FrameTap>,
+    last_fullscreen_app: Option<bool>,
+    last_foreground: Option<isize>,
 }
 
 // SAFETY: the backend owns thread-affine `HWND`s. The daemon constructs it on
@@ -222,6 +232,9 @@ impl Win32Backend {
             has_painted_this_session: false,
             display_notify: None,
             video_presenter: video::Win32VideoPresenter::new(),
+            frame_tap: None,
+            last_fullscreen_app: None,
+            last_foreground: None,
         })
     }
 
@@ -322,6 +335,7 @@ impl Drop for Win32Backend {
     fn drop(&mut self) {
         // INV-11: never leave the user with a wallpaper we switched in.
         self.restore_desktop_wallpaper();
+        self.clear_frame_tap();
     }
 }
 
@@ -531,11 +545,45 @@ impl DisplayBackend for Win32Backend {
     }
 
     fn environment(&mut self) -> EnvironmentState {
-        let fullscreen_app = matches!(
-            // SAFETY: the shell query takes no pointers and returns a state.
-            unsafe { SHQueryUserNotificationState() },
-            Ok(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY
+        // SAFETY: the shell query takes no pointers and returns a state.
+        let query_state = unsafe { SHQueryUserNotificationState() }.ok();
+        let query_fullscreen = matches!(
+            query_state,
+            Some(state) if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_BUSY
         );
+        let foreground = foreground_window();
+        let class = foreground.as_ref().map_or("", |(_, class)| class.as_str());
+        let fg_hwnd = foreground.as_ref().map_or(0, |(hwnd, _)| hwnd.0 as isize);
+        let shell_host = foreground
+            .as_ref()
+            .is_some_and(|(hwnd, class)| foreground_is_shell_host(*hwnd, class));
+        let covers_monitor = foreground
+            .as_ref()
+            .is_some_and(|(hwnd, _)| foreground_covers_monitor(*hwnd));
+        let fullscreen_app = query_fullscreen && !shell_host && covers_monitor;
+        if self.last_fullscreen_app != Some(fullscreen_app) || self.last_foreground != Some(fg_hwnd)
+        {
+            self.last_fullscreen_app = Some(fullscreen_app);
+            self.last_foreground = Some(fg_hwnd);
+            let fg_pid = foreground.as_ref().map_or(0, |(hwnd, _)| window_pid(*hwnd));
+            let fg_process = process_name(fg_pid);
+            let root_class = foreground
+                .as_ref()
+                .map_or(String::new(), |(hwnd, _)| window_class(root_window(*hwnd)));
+            tracing::info!(
+                fullscreen = fullscreen_app,
+                query = ?query_state,
+                query_fullscreen,
+                class,
+                root_class,
+                hwnd = fg_hwnd,
+                pid = fg_pid,
+                process = fg_process,
+                shell_host,
+                covers_monitor,
+                "fullscreen detection changed"
+            );
+        }
         let session_locked = session_is_locked();
 
         let battery_percent = {
@@ -613,13 +661,20 @@ impl DisplayBackend for Win32Backend {
             .surfaces
             .get(&surface)
             .ok_or(PlatformError::UnknownSurface(surface))?;
-        let rect = self.rects.get(&window.monitor).copied().unwrap_or_default();
+        let hwnd = window.hwnd;
+        let monitor = window.monitor.clone();
+        let rect = self.rects.get(&monitor).copied().unwrap_or_default();
         let output_size = (
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         );
-        self.video_presenter
-            .present(surface.0, window.hwnd, output_size, frame)?;
+        self.video_presenter.present(
+            surface.0,
+            hwnd,
+            output_size,
+            frame,
+            self.frame_tap.as_mut(),
+        )?;
         Ok(true)
     }
 
@@ -636,13 +691,20 @@ impl DisplayBackend for Win32Backend {
             .surfaces
             .get(&surface)
             .ok_or(PlatformError::UnknownSurface(surface))?;
-        let rect = self.rects.get(&window.monitor).copied().unwrap_or_default();
+        let hwnd = window.hwnd;
+        let monitor = window.monitor.clone();
+        let rect = self.rects.get(&monitor).copied().unwrap_or_default();
         let output_size = (
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         );
-        self.video_presenter
-            .present_texture(surface.0, window.hwnd, output_size, frame)?;
+        self.video_presenter.present_texture(
+            surface.0,
+            hwnd,
+            output_size,
+            frame,
+            self.frame_tap.as_mut(),
+        )?;
         Ok(true)
     }
 
@@ -653,10 +715,230 @@ impl DisplayBackend for Win32Backend {
     fn release_video_presenter(&mut self, surface: Option<SurfaceHandle>) {
         self.video_presenter.release(surface.map(|s| s.0));
     }
+
+    fn create_frame_tap(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<FrameTap>, PlatformError> {
+        if let Some(existing) = self.frame_tap.as_ref()
+            && existing.width() == width
+            && existing.height() == height
+        {
+            tracing::debug!(width, height, "shared frame tap reused");
+            return Ok(Some(FrameTap {
+                width,
+                height,
+                slot_names: [
+                    frame_tap::SLOT_NAMES[0].to_owned(),
+                    frame_tap::SLOT_NAMES[1].to_owned(),
+                ],
+            }));
+        }
+        self.clear_frame_tap();
+        self.frame_tap = None;
+        match frame_tap::Win32FrameTap::new(width, height) {
+            Ok(tap) => {
+                self.frame_tap = Some(tap);
+                tracing::info!(width, height, "shared frame tap ready");
+                Ok(Some(FrameTap {
+                    width,
+                    height,
+                    slot_names: [
+                        frame_tap::SLOT_NAMES[0].to_owned(),
+                        frame_tap::SLOT_NAMES[1].to_owned(),
+                    ],
+                }))
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not create the shared frame tap");
+                Ok(None)
+            }
+        }
+    }
+
+    fn frame_tap_sequence(&self) -> u64 {
+        self.frame_tap.as_ref().map_or(0, |tap| tap.seq())
+    }
+
+    fn publish_frame_tap(&mut self, sequence: u64) {
+        if let Some(tap) = self.frame_tap.as_mut() {
+            tap.publish(sequence);
+        }
+    }
+
+    fn clear_frame_tap(&mut self) {
+        if let Some(tap) = self.frame_tap.as_mut() {
+            tap.clear();
+        }
+    }
 }
 
 /// Longest wallpaper path Windows reports, including the terminating NUL.
 const MAX_WALLPAPER_PATH: usize = 260;
+
+/// Class name of a live window, empty when it cannot be read.
+fn window_class(hwnd: HWND) -> String {
+    let mut buffer = [0u16; 64];
+    // SAFETY: the buffer has 64 UTF-16 units and the API writes at most that
+    // many, returning the copied length.
+    let len = unsafe { GetClassNameW(hwnd, &mut buffer) };
+    if len > 0 {
+        String::from_utf16_lossy(&buffer[..len as usize])
+    } else {
+        String::new()
+    }
+}
+
+/// Foreground window handle and class name.
+fn foreground_window() -> Option<(HWND, String)> {
+    // SAFETY: `GetForegroundWindow` returns a borrowed handle or null.
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    Some((hwnd, window_class(hwnd)))
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    // SAFETY: `pid` is a valid out-pointer; the call only reads the window.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    pid
+}
+
+/// Base file name of the process at `pid`, empty when it cannot be read.
+fn process_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    // SAFETY: `OpenProcess` returns an owned handle or an error.
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return String::new();
+    };
+    let mut buffer = [0u16; 320];
+    let mut len = buffer.len() as u32;
+    // SAFETY: the buffer is valid for `len` UTF-16 units.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: the handle came from `OpenProcess` and is closed once here.
+    unsafe {
+        let _ = CloseHandle(process);
+    }
+    if !ok {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buffer[..len as usize]);
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(path.as_str())
+        .to_owned()
+}
+
+/// True when the process at `pid` is WacOS, Sequoia Shell, or lwed.
+fn process_is_wacos(pid: u32) -> bool {
+    let name = process_name(pid).to_ascii_lowercase();
+    name.starts_with("wacos") || name.starts_with("sequoia") || name.starts_with("lwed")
+}
+
+/// Top-level ancestor of a window, or the window itself when it is top-level.
+fn root_window(hwnd: HWND) -> HWND {
+    // SAFETY: the call only reads the window tree.
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() { hwnd } else { root }
+}
+
+/// True when the window is part of the desktop shell, WacOS, or is a DWM
+/// transition window (`Ghost`, shown while a window is minimized/maximized).
+///
+/// WacOS keeps fullscreen shell windows (`SequoiaMesa`, its apps and panels).
+/// Windows reports `QUNS_BUSY` / `QUNS_RUNNING_D3D_FULL_SCREEN` while they are
+/// on the desktop, even when no application is in exclusive fullscreen. Treat
+/// those windows as shell hosts so LWEngine does not pause on the desktop.
+fn foreground_is_shell_host(hwnd: HWND, class: &str) -> bool {
+    let root = root_window(hwnd);
+    let root_class = if root == hwnd {
+        class.to_owned()
+    } else {
+        window_class(root)
+    };
+    let is_shell_class = |c: &str| {
+        c.starts_with("Sequoia")
+            || c.starts_with("WacOS")
+            || matches!(
+                c,
+                "Progman"
+                    | "WorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "SHELLDLL_DefView"
+                    | "SysListView32"
+                    | "DirectUIHWND"
+                    | "Ghost"
+                    | "LWEngineWallpaper"
+            )
+    };
+    if is_shell_class(class) || is_shell_class(&root_class) {
+        return true;
+    }
+    for h in [hwnd, root] {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid out-pointer; the call only reads the window.
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
+        }
+        if process_is_wacos(pid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when the foreground window covers its monitor and is not a normal
+/// maximized window with a title bar. Uses the top-level ancestor so child
+/// windows of a host never look like fullscreen apps on their own.
+fn foreground_covers_monitor(hwnd: HWND) -> bool {
+    let root = root_window(hwnd);
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is a valid out-pointer; the call only reads the window.
+    if unsafe { GetWindowRect(root, &mut rect) }.is_err() {
+        return false;
+    }
+    // SAFETY: the call takes a live window handle.
+    let monitor = unsafe { MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a valid out-pointer and `monitor` is live.
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    let monitor_rect = info.rcMonitor;
+    let covers = rect.left <= monitor_rect.left + 1
+        && rect.top <= monitor_rect.top + 1
+        && rect.right >= monitor_rect.right - 1
+        && rect.bottom >= monitor_rect.bottom - 1;
+    if !covers {
+        return false;
+    }
+    // A normal maximized window with a title bar is not fullscreen.
+    // SAFETY: the calls only read the window style/state.
+    let maximized = unsafe { IsZoomed(root) }.as_bool();
+    // SAFETY: the call reads the window style.
+    let style = unsafe { GetWindowLongW(root, GWL_STYLE) } as u32;
+    !(maximized && style & WS_CAPTION.0 != 0)
+}
 
 /// Wallpaper currently shown by the shell, if it reports one.
 fn current_wallpaper() -> Option<PathBuf> {

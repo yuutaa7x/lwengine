@@ -229,6 +229,20 @@ pub fn piped_child_stdout(_capacity: u32) -> Option<(std::process::Stdio, std::f
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SurfaceHandle(pub u64);
 
+/// Named shared-texture frame tap published by the backend.
+///
+/// The producer renders into two BGRA8 shared textures whose names are stable
+/// for the life of the tap. The frame mapping header is fixed at 32 bytes:
+/// magic `u32`, version `u32`, active `u32`, width `u32`, height `u32`, format
+/// `u32`, sequence `u64` (all offsets are little-endian; the sequence is at
+/// byte offset 24 and the header is 32 bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameTap {
+    pub width: u32,
+    pub height: u32,
+    pub slot_names: [String; 2],
+}
+
 /// One decoded NV12 video frame for backends with a native video presenter.
 pub struct VideoNv12Frame<'a> {
     pub width: u32,
@@ -402,6 +416,32 @@ pub trait DisplayBackend: Send + fmt::Debug {
     }
 
     fn mark_painted(&mut self) {}
+
+    /// Create (or reuse) the cross-process frame tap for `width` x `height`.
+    ///
+    /// Returns `Ok(None)` when the backend does not support frame sharing.
+    fn create_frame_tap(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<FrameTap>, PlatformError> {
+        let _ = (width, height);
+        Ok(None)
+    }
+
+    /// Sequence number currently published through the frame tap (0 = none).
+    fn frame_tap_sequence(&self) -> u64 {
+        0
+    }
+
+    /// Publish `sequence` after the producer finished writing slot `sequence % 2`.
+    fn publish_frame_tap(&mut self, sequence: u64) {
+        let _ = sequence;
+    }
+
+    /// Hide the current frame from consumers (they fall back until a new frame
+    /// is published). Keeps the shared textures and mapping alive.
+    fn clear_frame_tap(&mut self) {}
 }
 
 /// Select the best backend compiled into this build.

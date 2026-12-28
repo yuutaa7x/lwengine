@@ -238,7 +238,7 @@ kriteria itu belum terverifikasi. Lihat `docs/manual-qa.md`.
 **Deliverables**
 
 - [x] Power rules: pause fullscreen, session lock, battery threshold; state machine yang teruji + wiring backend/daemon (dites unit; QA live pending).
-- [x] Autostart per-user (tanpa admin) lewat Run key (`lwe autostart on|off|status`); `lwe-gui --minimized` mulai tersembunyi di tray (autostart GUI belum disambungkan ke flag ini).
+- [x] Autostart per-user (tanpa admin) lewat Run key (`lwe autostart on|off|status`); `lwe-gui --minimized` mulai tersembunyi di tray.
 - [x] Supervisor + restart backoff (maks 5x/menit) + fallback ke gambar statis.
 - [x] Installer per-user (MSI/EXE) + portable ZIP; uninstall bersih. *Diverifikasi 2026-12-17: installer 54,1 MB, portable ZIP 75,6 MB; install/uninstall silent bersih (dir, Run key, uninstall key terhapus; config user tetap).*
 - [x] `lwe doctor` lengkap (adapter, compositor, permissions, ffmpeg, attach); `lwe logs`; `lwe get`; file log terotasi.

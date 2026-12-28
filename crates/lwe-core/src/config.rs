@@ -278,12 +278,33 @@ impl Default for MonitorConfig {
     }
 }
 
+/// Update release channel (opt-in only, see ADR-0013).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+/// Optional update-checking preferences (disabled by default, NFR-9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Updates {
+    /// Allow explicit update checks when `true`. Never pings in the background
+    /// while `false` (the default).
+    pub enabled: bool,
+    /// Release channel to follow when updates are enabled.
+    pub channel: UpdateChannel,
+}
+
 /// Root configuration document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub general: General,
     pub media: Media,
+    pub updates: Updates,
     /// Keyed by stable monitor ID (see [`crate::monitor::MonitorId`]).
     #[serde(rename = "monitor")]
     pub monitors: BTreeMap<String, MonitorConfig>,

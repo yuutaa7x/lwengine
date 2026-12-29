@@ -67,7 +67,9 @@ Known gaps (do not report these as new bugs):
   produces the portable ZIP and compiles `packaging/windows/lwengine.iss` with
   Inno Setup 6 when `iscc` is installed. Inno Setup is not on the test machine.
 - `lwe-gui` (FR-5.5, FR-5.6) has a working settings window (Library,
-  Monitors, Power & Media, Status) and tray menu; Power & Media saves through
+  Settings, Status) with a right-hand panel for the selected wallpaper and a
+  single Apply popup; Settings holds Appearance, library folders, Monitors and
+  Power & Media. It also has a tray menu. Power & Media saves through
   `toml_edit` to preserve comments/unknown fields and then sends `Reload`.
   Library thumbnails use `lwe_media::thumbnail::load_thumbnail`: PNG/JPEG/WebP
   always decode in-process, and videos/AVIF decode in-process on

@@ -470,7 +470,9 @@ impl Drop for CompressHandle {
     }
 }
 
-/// Compress `input` with H.264 and resize/pad it to the chosen monitor size.
+/// Compress `input` with H.264 and resize it to `width`x`height`. The frame
+/// is scaled to cover the target and center-cropped, so a different aspect
+/// ratio (for example 16:9 to 16:10) has no black bars.
 pub fn spawn_compress(input: PathBuf, width: u32, height: u32) -> CompressHandle {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -496,9 +498,7 @@ fn compress_video(input: &Path, width: u32, height: u32, cancel: &AtomicBool) ->
     let height = (height & !1).max(2);
     let output = unique_output_path(input, width, height);
     let program = std::env::var("LWE_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned());
-    let filter = format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
-    );
+    let filter = compress_filter(width, height);
     let mut command = Command::new(program);
     command
         .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
@@ -562,6 +562,10 @@ fn compress_video(input: &Path, width: u32, height: u32, cancel: &AtomicBool) ->
         width,
         height,
     }
+}
+
+fn compress_filter(width: u32, height: u32) -> String {
+    format!("scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}")
 }
 
 fn unique_output_path(input: &Path, width: u32, height: u32) -> PathBuf {
@@ -793,6 +797,14 @@ mod tests {
         let image = ColorImage::from_rgba_unmultiplied([16, 16], &vec![120u8; 16 * 16 * 4]);
         let other = ColorImage::from_rgba_unmultiplied([8, 8], &vec![120u8; 8 * 8 * 4]);
         assert_eq!(perceptual_hash(&image), perceptual_hash(&other));
+    }
+
+    #[test]
+    fn compress_filter_crops_to_fill_without_black_bars() {
+        let filter = compress_filter(1920, 1200);
+        assert!(filter.contains("force_original_aspect_ratio=increase"));
+        assert!(filter.contains("crop=1920:1200"));
+        assert!(!filter.contains("pad="));
     }
 
     #[test]

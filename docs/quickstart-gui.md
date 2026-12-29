@@ -22,20 +22,21 @@ Pilih **Exit** di menu tray untuk keluar.
 
 ## Tab
 
-- **Library** — tambah/hapus folder library (folder picker native), scan ulang,
-  dan grid thumbnail 128px. Semua format (PNG/JPEG/WebP, video, AVIF) di-decode
-  lewat `lwe-media`; build/rilis dengan `video-ffmpeg` melakukannya in-process
-  dengan DLL FFmpeg yang dibundel, sedangkan build default memakai
-  `ffmpeg`/`ffprobe` eksternal (placeholder bila decoder tidak ada).
-  Klik tile untuk memilih, lalu **Apply to all monitors** atau **Apply to selected
-  monitor**. Tombol **Delete file…** menghapus file terpilih dari disk setelah
-  konfirmasi (assignment yang menunjuk file itu ikut dibersihkan).
-- **Monitors** — pilih target monitor, assign wallpaper terpilih, atau clear
-  assignment per monitor / default.
-- **Power & Media** — ubah `pause_on_fullscreen`, `pause_on_battery_below`,
-  `crossfade_ms`, `max_height`, dan `hw_decode`. **Save & Reload** menulis `config.toml` lewat
-  `toml_edit` (komentar dan field tak dikenal dipertahankan) lalu mengirim
-  `Reload` ke daemon.
+- **Library** — grid thumbnail 128px dan section **Duplicate videos**. Semua
+  format (PNG/JPEG/WebP, video, AVIF) di-decode lewat `lwe-media`; build/rilis
+  dengan `video-ffmpeg` melakukannya in-process dengan DLL FFmpeg yang dibundel,
+  sedangkan build default memakai `ffmpeg`/`ffprobe` eksternal (placeholder bila
+  decoder tidak ada). Klik tile untuk memilih: panel kanan muncul dari kanan
+  dengan tombol **Apply…** (popup pilih fit dan target semua/satu monitor),
+  **Compress & resize** (resolusi bebas, checkbox **Maintain aspect ratio**,
+  hasil di-crop tengah tanpa black bar), **Clear all wallpapers**, dan
+  **Delete file…** (hapus dari disk setelah konfirmasi).
+- **Settings** — **Appearance** (Dark mode, Windows accent), **Library
+  folders** (Add folder, Scan, Remove), **Monitors** (target drag-and-drop,
+  assign/clear per monitor atau default), dan **Power & Media**
+  (`pause_on_fullscreen`, `pause_on_battery_below`, `crossfade_ms`,
+  `max_height`, `hw_decode`, update opt-in). **Save & Reload** menulis
+  `config.toml` lewat `toml_edit` lalu mengirim `Reload` ke daemon.
 - **Status** — status daemon, adapter, uptime, jumlah wallpaper, frame drop,
   waktu frame GPU, dan path config.
 
@@ -49,10 +50,11 @@ library.
 
 Jendela memakai gaya Fluent (ala Settings Windows 11): sidebar navigasi di kiri
 dan kartu-kartu di halaman kanan. Tema awal mengikuti pengaturan Windows
-(terang/gelap), dan bisa diganti sementara lewat switch **Dark mode** di sidebar.
-Switch **Windows accent** memakai warna aksen Windows untuk tombol dan aksen UI.
-Tombol hamburger di atas sidebar menciutkan sidebar menjadi ikon saja (label
-muncul sebagai tooltip saat hover); saat diciutkan switch tema disembunyikan.
+(terang/gelap), dan bisa diganti sementara lewat switch **Dark mode** di
+**Settings > Appearance**. Switch **Windows accent** memakai warna aksen Windows
+untuk tombol dan aksen UI. Tombol hamburger di atas sidebar menciutkan sidebar
+menjadi ikon saja (label muncul sebagai tooltip saat hover); tombol Refresh dan
+Pause/Resume tetap sejajar kiri ke kanan.
 Perpindahan halaman beranimasi fade/slide dan sidebar beranimasi saat
 menciut/membuka.
 

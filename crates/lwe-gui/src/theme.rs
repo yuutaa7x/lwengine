@@ -503,8 +503,7 @@ pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavIcon {
     Library,
-    Monitors,
-    PowerMedia,
+    Settings,
     Status,
 }
 
@@ -626,7 +625,7 @@ pub fn sidebar_toggle_button(ui: &mut Ui, palette: Palette, collapsed: bool) -> 
 
 /// Compact sidebar action button with a painted glyph and a hover tooltip.
 pub fn sidebar_action_button(ui: &mut Ui, palette: Palette, icon: SidebarIcon) -> Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(40.0, 32.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(28.0, 32.0), egui::Sense::click());
     let hover_t =
         ui.ctx()
             .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.12);
@@ -698,33 +697,13 @@ fn draw_nav_icon(painter: &Painter, rect: Rect, icon: NavIcon, color: Color32) {
             draw(c.x - size - gap / 2.0, c.y + gap / 2.0);
             draw(c.x + gap / 2.0, c.y + gap / 2.0);
         }
-        NavIcon::Monitors => {
-            let screen = Rect::from_center_size(egui::pos2(c.x, c.y - 1.5), Vec2::new(15.0, 10.0));
-            painter.rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Inside);
-            painter.line_segment(
-                [egui::pos2(c.x, screen.bottom()), egui::pos2(c.x, c.y + 6.5)],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - 4.0, c.y + 6.5),
-                    egui::pos2(c.x + 4.0, c.y + 6.5),
-                ],
-                stroke,
-            );
-        }
-        NavIcon::PowerMedia => {
-            let frame = Rect::from_center_size(c, Vec2::new(16.0, 13.0));
-            painter.rect_stroke(frame, CornerRadius::same(3), stroke, StrokeKind::Inside);
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(c.x - 2.5, c.y - 3.5),
-                    egui::pos2(c.x + 3.5, c.y),
-                    egui::pos2(c.x - 2.5, c.y + 3.5),
-                ],
-                color,
-                Stroke::NONE,
-            ));
+        NavIcon::Settings => {
+            // Three sliders: the common settings glyph.
+            for (row, knob) in [(-5.0_f32, 3.0_f32), (0.0, -4.0), (5.0, 2.0)] {
+                let y = c.y + row;
+                painter.line_segment([egui::pos2(c.x - 7.5, y), egui::pos2(c.x + 7.5, y)], stroke);
+                painter.circle_filled(egui::pos2(c.x + knob, y), 2.2, color);
+            }
         }
         NavIcon::Status => {
             painter.circle_stroke(c, 7.5, stroke);

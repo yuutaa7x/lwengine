@@ -4,6 +4,21 @@ All entries here are under `Unreleased` until they land on `main`.
 
 ## Unreleased
 
+### GUI: right selection panel, Apply popup, Settings, free resize
+
+- The Library page no longer shows the always-visible Apply wallpaper card or
+  the Custom spec field. Selecting a wallpaper slides a right-hand panel in
+  from the right with Apply, Compress & resize, Clear all, and Delete file.
+- Apply is one button that opens a popup to pick the fit (cover/contain/
+  stretch/center) and the target monitor (all monitors or one monitor).
+- Compress & resize takes any width and height, has a **Maintain aspect ratio**
+  checkbox, and center-crops the frame to fill the target instead of padding,
+  so a 16:9 video resized to 16:10 has no black bars.
+- Left sidebar now has Library, Settings, and Status. Settings holds Appearance
+  (Dark mode, Windows accent), Library folders (Add folder/Scan/Remove),
+  Monitors, and Power & Media.
+- Sidebar Refresh and Pause/Resume buttons sit side by side, left to right.
+
 ### CI and release automation
 
 - CI now runs on Windows only; Linux CI is deferred until the X11/Wayland

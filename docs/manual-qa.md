@@ -186,11 +186,15 @@
   `clip.mp4` 4K dan `clip-1080p.mp4`) serta varian `ezgif.com-video-speed`.
   Pastikan section **Duplicate videos** muncul, resolusi kecil di atas dan
   resolusi besar di bawah, dan tile utama menampilkan `VIDEO WxH`.
-- **Compress & resize:** pilih satu video, pilih target satu monitor di combo
-  Library, klik **Compress & resize to WxH**. Pastikan file baru
-  `<nama>-WxH.mp4` muncul tanpa menimpa file asli, resolusinya sama dengan
-  monitor (letterbox bila aspek beda), dan library ter-rescan otomatis.
+- **Compress & resize:** pilih satu video, panel kanan muncul dari kanan.
+  Isi Width/Height bebas, coba checkbox **Maintain aspect ratio**, klik
+  **Compress & resize**. Pastikan file baru `<nama>-WxH.mp4` muncul tanpa
+  menimpa file asli, hasilnya memenuhi frame tanpa black bar (crop tengah bila
+  aspek beda, mis. 16:9 -> 16:10), dan library ter-rescan otomatis.
   Memerlukan `ffmpeg` dengan encoder `libx264` di PATH atau `LWE_FFMPEG`.
+  Cek juga popup **Apply…** (fit + target semua/satu monitor), panel kanan
+  hanya muncul saat wallpaper dipilih, halaman **Settings**, dan tombol
+  Refresh/Pause sejajar di sidebar.
 - **Update opt-in:** dengan `[updates] enabled = false` tidak ada request
   jaringan saat GUI dibuka. Tombol **Check now** di Power & Media menampilkan
   rilis terbaru; **Download & install** memverifikasi `SHA256SUMS.txt` lalu

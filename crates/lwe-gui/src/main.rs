@@ -7,9 +7,10 @@
 //! applies the change; see `config_edit`).
 //!
 //! Layout: a Fluent-style settings window with a left navigation rail
-//! (Library, Monitors, Power & Media, Status) plus a tray icon that can
-//! pause/resume, open the config, show the window, and exit. Closing the
-//! window hides it to the tray; only Exit quits.
+//! (Library, Settings, Status), a right side panel that slides in when a
+//! wallpaper is selected, plus a tray icon that can pause/resume, open the
+//! config, show the window, and exit. Closing the window hides it to the tray;
+//! only Exit quits.
 //!
 //! FR-5.5 (tray icon), FR-5.6 (GUI settings), FR-5.7 (drag-and-drop and
 //! preview thumbnails).
@@ -69,8 +70,7 @@ const MAX_THUMBNAILS_PER_FRAME: usize = 6;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Library,
-    Monitors,
-    PowerMedia,
+    Settings,
     Status,
 }
 
@@ -92,10 +92,8 @@ enum Action {
     ApplySelection {
         monitor: Option<String>,
     },
-    ApplyCustomSpec {
-        spec: String,
-        monitor: Option<String>,
-    },
+    CloseSelection,
+    CloseApplyDialog,
     Clear {
         monitor: Option<String>,
         all: bool,
@@ -205,7 +203,14 @@ struct LweApp {
     /// assignment).
     selected_monitor: Option<String>,
     fit: Fit,
-    custom_spec: String,
+    /// True while the Apply popup (fit + target monitor) is open.
+    apply_dialog: bool,
+    /// Free resolution and aspect lock for Compress & resize.
+    compress_width: u32,
+    compress_height: u32,
+    compress_maintain_aspect: bool,
+    /// Video path the compress fields were last prefilled for.
+    compress_prepared_for: Option<PathBuf>,
     /// Running library scan, if any.
     scan: Option<ScanHandle>,
     items: Vec<MediaItem>,
@@ -289,7 +294,11 @@ impl LweApp {
             selection: None,
             selected_monitor: None,
             fit: Fit::Cover,
-            custom_spec: String::new(),
+            apply_dialog: false,
+            compress_width: 1920,
+            compress_height: 1080,
+            compress_maintain_aspect: false,
+            compress_prepared_for: None,
             scan: None,
             items: Vec::new(),
             thumbnails: HashMap::new(),
@@ -792,21 +801,36 @@ impl LweApp {
         }
     }
 
-    fn compress_target(&self) -> Option<(PathBuf, u32, u32)> {
-        let path = self.selected_library_path()?;
-        let item = self.items.iter().find(|item| item.path == path)?;
-        if item.kind != MediaKind::Video {
-            return None;
+    /// Default the Compress & resize fields to the target monitor size when a
+    /// different video becomes selected. The user can still type any size.
+    fn prepare_compress_defaults(&mut self) {
+        let Some(path) = self.selected_library_path() else {
+            self.compress_prepared_for = None;
+            return;
+        };
+        if self.compress_prepared_for.as_deref() == Some(path.as_path()) {
+            return;
         }
-        let monitor = match &self.selected_monitor {
+        let Some(item) = self.items.iter().find(|item| item.path == path) else {
+            return;
+        };
+        if item.kind != MediaKind::Video {
+            self.compress_prepared_for = None;
+            return;
+        }
+        self.compress_prepared_for = Some(path);
+        let target = match &self.selected_monitor {
             Some(id) => self
                 .monitors
                 .iter()
-                .find(|monitor| monitor.id.as_str() == id),
-            None if self.monitors.len() == 1 => self.monitors.first(),
-            None => None,
-        }?;
-        Some((path, monitor.size_px.0, monitor.size_px.1))
+                .find(|monitor| monitor.id.as_str() == id)
+                .map(|monitor| monitor.size_px),
+            None => self.monitors.first().map(|monitor| monitor.size_px),
+        };
+        let (width, height) = target.or(item.resolution).unwrap_or((1920, 1080));
+        self.compress_width = even_dimension(width);
+        self.compress_height = even_dimension(height);
+        self.compress_maintain_aspect = false;
     }
 
     fn poll_folder_pick(&mut self) {
@@ -979,17 +1003,21 @@ impl LweApp {
             },
             Action::OpenConfig => self.open_config_file(),
             Action::OpenConfigFolder => self.open_config_folder(),
-            Action::ApplySelection { monitor } => match self.selection.clone() {
-                Some(selection) => match parse_spec(&selection) {
-                    Ok(spec) => self.apply_spec(spec, monitor),
-                    Err(error) => self.notice_err(error.to_string()),
-                },
-                None => self.notice_err("select a wallpaper first"),
-            },
-            Action::ApplyCustomSpec { spec, monitor } => match parse_spec(&spec) {
-                Ok(spec) => self.apply_spec(spec, monitor),
-                Err(error) => self.notice_err(error.to_string()),
-            },
+            Action::ApplySelection { monitor } => {
+                self.apply_dialog = false;
+                match self.selection.clone() {
+                    Some(selection) => match parse_spec(&selection) {
+                        Ok(spec) => self.apply_spec(spec, monitor),
+                        Err(error) => self.notice_err(error.to_string()),
+                    },
+                    None => self.notice_err("select a wallpaper first"),
+                }
+            }
+            Action::CloseSelection => {
+                self.selection = None;
+                self.apply_dialog = false;
+            }
+            Action::CloseApplyDialog => self.apply_dialog = false,
             Action::Clear { monitor, all } => {
                 self.client.send(
                     CallKind::Action,
@@ -1193,7 +1221,7 @@ impl LweApp {
             theme::ease_out,
         );
         let compact = expand < 0.5;
-        let width = egui::lerp(64.0..=220.0, expand);
+        let width = egui::lerp(80.0..=220.0, expand);
         let side_margin = egui::lerp(8.0..=12.0, expand).round() as i8;
         let margin = egui::Margin::symmetric(side_margin, 14);
         egui::SidePanel::left("nav")
@@ -1235,8 +1263,7 @@ impl LweApp {
 
                 let items = [
                     (Tab::Library, NavIcon::Library, "Library"),
-                    (Tab::Monitors, NavIcon::Monitors, "Monitors"),
-                    (Tab::PowerMedia, NavIcon::PowerMedia, "Power & Media"),
+                    (Tab::Settings, NavIcon::Settings, "Settings"),
                     (Tab::Status, NavIcon::Status, "Status"),
                 ];
                 for (tab, icon, label) in items {
@@ -1276,29 +1303,7 @@ impl LweApp {
                     ui.add_space(10.0);
                     theme::divider(ui, p);
 
-                    if compact {
-                        ui.add_space(8.0);
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Dark mode").size(13.0).color(p.text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut dark = self.dark;
-                                if theme::toggle(ui, p, &mut dark).changed() {
-                                    actions.push(Action::ToggleTheme);
-                                }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Windows accent").size(13.0).color(p.text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut accent = self.use_windows_accent;
-                                if theme::toggle(ui, p, &mut accent).changed() {
-                                    actions.push(Action::ToggleAccent);
-                                }
-                            });
-                        });
-                        ui.add_space(8.0);
-                    }
+                    ui.add_space(8.0);
 
                     let paused = self.status.as_ref().is_some_and(|status| status.paused);
                     let (label, command) = if paused {
@@ -1307,23 +1312,22 @@ impl LweApp {
                         ("Pause", IpcCommand::Pause)
                     };
                     if compact {
-                        let pad = ((ui.available_width() - 40.0) / 2.0).max(0.0);
+                        // Side by side, left to right, inside the narrow rail.
+                        let pad = ((ui.available_width() - 64.0) / 2.0).max(0.0);
                         ui.horizontal(|ui| {
                             ui.add_space(pad);
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             if theme::sidebar_action_button(ui, p, SidebarIcon::Refresh)
                                 .on_hover_text("Refresh")
                                 .clicked()
                             {
                                 actions.push(Action::Refresh);
                             }
-                        });
-                        let icon = if paused {
-                            SidebarIcon::Play
-                        } else {
-                            SidebarIcon::Pause
-                        };
-                        ui.horizontal(|ui| {
-                            ui.add_space(pad);
+                            let icon = if paused {
+                                SidebarIcon::Play
+                            } else {
+                                SidebarIcon::Pause
+                            };
                             if theme::sidebar_action_button(ui, p, icon)
                                 .on_hover_text(label)
                                 .clicked()
@@ -1332,12 +1336,14 @@ impl LweApp {
                             }
                         });
                     } else {
-                        if theme::secondary_button(ui, p, "Refresh").clicked() {
-                            actions.push(Action::Refresh);
-                        }
-                        if theme::secondary_button(ui, p, label).clicked() {
-                            actions.push(Action::Send(CallKind::Action, command));
-                        }
+                        ui.horizontal(|ui| {
+                            if theme::secondary_button(ui, p, "Refresh").clicked() {
+                                actions.push(Action::Refresh);
+                            }
+                            if theme::secondary_button(ui, p, label).clicked() {
+                                actions.push(Action::Send(CallKind::Action, command));
+                            }
+                        });
                     }
                 });
             });
@@ -1364,219 +1370,14 @@ impl LweApp {
             });
     }
 
-    fn ui_library(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn ui_library(&mut self, ui: &mut Ui, _actions: &mut Vec<Action>) {
         let p = self.palette;
         theme::page_header(
             ui,
             p,
             "Library",
-            "Folders LWEngine scans for wallpapers. Drag a folder onto the window or use Add folder.",
+            "Pick a wallpaper to open the side panel. Drag a file to apply it, or a folder to add it to the library.",
         );
-
-        theme::card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                theme::section_title(ui, p, "Folders");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::primary_button(ui, p, "Add folder…").clicked() {
-                        actions.push(Action::PickFolder);
-                    }
-                    if theme::secondary_button(ui, p, "Scan").clicked() {
-                        actions.push(Action::Rescan);
-                    }
-                });
-            });
-            ui.add_space(4.0);
-            match &self.library {
-                Some(library) if !library.folders.is_empty() => {
-                    for folder in &library.folders {
-                        ui.horizontal(|ui| {
-                            if folder.exists {
-                                theme::badge(ui, "ok", p.success);
-                            } else {
-                                theme::badge(ui, "missing", p.danger);
-                            }
-                            ui.label(RichText::new(&folder.path).size(13.0).color(p.text));
-                            if let Some(files) = folder.files {
-                                ui.label(
-                                    RichText::new(format!("{files} files"))
-                                        .size(12.0)
-                                        .color(p.muted),
-                                );
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if theme::secondary_button(ui, p, "Remove").clicked() {
-                                    actions.push(Action::Send(
-                                        CallKind::Action,
-                                        IpcCommand::LibraryRemove {
-                                            path: folder.path.clone(),
-                                        },
-                                    ));
-                                }
-                            });
-                        });
-                    }
-                }
-                Some(_) => {
-                    ui.label(RichText::new("No library folders yet.").color(p.muted));
-                }
-                None => {
-                    ui.label(RichText::new("Waiting for the daemon…").color(p.muted));
-                }
-            }
-            if let Some(library) = &self.library {
-                if let Some(total) = library.total {
-                    ui.label(
-                        RichText::new(format!("Daemon counted {total} supported files."))
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                }
-                for error in &library.errors {
-                    ui.colored_label(p.danger, error);
-                }
-            }
-        });
-
-        let delete_target = self.selected_library_path();
-        let compress_target = self.compress_target();
-        let compress_label = self.compress_label.clone();
-        let compress_busy = self.compress_handle.is_some();
-        let compress_button_text = match &compress_target {
-            Some((_, width, height)) => format!("Compress & resize to {width}x{height}"),
-            None => "Compress & resize to monitor".to_owned(),
-        };
-        let monitor_target_text = match &self.selected_monitor {
-            Some(id) => self.monitor_label(id),
-            None => "Target: All monitors (default)".to_owned(),
-        };
-        ui.add_space(10.0);
-        theme::card(ui, p, |ui| {
-            theme::section_title(ui, p, "Apply wallpaper");
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                // Selection text hidden per user request.
-                egui::ComboBox::from_id_salt("fit")
-                    .width(120.0)
-                    .selected_text(format!("Fit: {}", self.fit))
-                    .show_ui(ui, |ui| {
-                        for fit in [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Center] {
-                            ui.selectable_value(&mut self.fit, fit, fit.as_str());
-                        }
-                    });
-                let mut target_choice = self.selected_monitor.clone();
-                let combo = egui::ComboBox::from_id_salt("library_target")
-                    .width(230.0)
-                    .selected_text(monitor_target_text)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut target_choice, None, "All monitors (default)");
-                        for monitor in &self.monitors {
-                            ui.selectable_value(
-                                &mut target_choice,
-                                Some(monitor.id.as_str().to_owned()),
-                                format!(
-                                    "{} ({}x{})",
-                                    monitor.name, monitor.size_px.0, monitor.size_px.1
-                                ),
-                            );
-                        }
-                    });
-                if combo.response.changed() {
-                    self.selected_monitor = target_choice;
-                }
-                if theme::primary_button(ui, p, "Apply to all monitors").clicked() {
-                    actions.push(Action::ApplySelection { monitor: None });
-                }
-                let target = self.selected_monitor.clone();
-                if theme::secondary_button(ui, p, "Apply to selected monitor").clicked() {
-                    actions.push(Action::ApplySelection { monitor: target });
-                }
-                ui.add_enabled_ui(compress_target.is_some() && !compress_busy, |ui| {
-                    if theme::secondary_button(ui, p, &compress_button_text).clicked()
-                        && let Some((path, width, height)) = &compress_target
-                    {
-                        actions.push(Action::CompressVideo {
-                            path: path.clone(),
-                            width: *width,
-                            height: *height,
-                        });
-                    }
-                })
-                .response
-                .on_disabled_hover_text(
-                    "Select a video in the library and choose one monitor as target first",
-                );
-            });
-            if let Some(label) = &compress_label {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(
-                        RichText::new(format!("Compressing {label}..."))
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                });
-            }
-            theme::divider(ui, p);
-            ui.horizontal_wrapped(|ui| {
-                let target = self.selected_monitor.clone();
-                if theme::secondary_button(ui, p, "Clear all wallpapers").clicked() {
-                    actions.push(Action::Clear {
-                        monitor: None,
-                        all: true,
-                    });
-                }
-                if let Some(monitor) = &target
-                    && theme::secondary_button(
-                        ui,
-                        p,
-                        &format!("Clear {}", self.monitor_label(monitor)),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::Clear {
-                        monitor: Some(monitor.clone()),
-                        all: false,
-                    });
-                }
-                ui.add_enabled_ui(delete_target.is_some(), |ui| {
-                    let color = if delete_target.is_some() {
-                        p.danger
-                    } else {
-                        p.muted
-                    };
-                    let delete_button =
-                        theme::secondary_button_colored(ui, p, "Delete file…", color);
-                    if delete_button.clicked()
-                        && let Some(path) = &delete_target
-                    {
-                        actions.push(Action::RequestDelete { path: path.clone() });
-                    }
-                    if delete_target.is_none() {
-                        delete_button.on_hover_text("Select a wallpaper from the grid first");
-                    }
-                });
-            });
-            theme::divider(ui, p);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Custom spec").size(13.0).color(p.muted));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_spec)
-                        .desired_width(300.0)
-                        .hint_text("shader:plasma or image:C:\\path.png"),
-                );
-                if theme::secondary_button(ui, p, "Apply").clicked()
-                    && !self.custom_spec.trim().is_empty()
-                {
-                    let target = self.selected_monitor.clone();
-                    actions.push(Action::ApplyCustomSpec {
-                        spec: self.custom_spec.trim().to_owned(),
-                        monitor: target,
-                    });
-                }
-            });
-        });
-
         let duplicate_groups = library::duplicate_groups(&self.items, &self.video_hashes);
         if !duplicate_groups.is_empty() {
             ui.add_space(10.0);
@@ -1811,15 +1612,8 @@ impl LweApp {
             });
     }
 
-    fn ui_monitors(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn ui_monitors_content(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = self.palette;
-        theme::page_header(
-            ui,
-            p,
-            "Monitors",
-            "Choose where a selected wallpaper goes and what each monitor shows.",
-        );
-
         theme::card(ui, p, |ui| {
             theme::section_title(ui, p, "Assignment target");
             ui.add_space(6.0);
@@ -1848,7 +1642,7 @@ impl LweApp {
             }
             ui.add_space(4.0);
             ui.label(
-                RichText::new("Drag-and-drop and 'Apply to selected monitor' use this target.")
+                RichText::new("Drag-and-drop uses this target; the Apply popup picks its own.")
                     .size(12.0)
                     .color(p.muted),
             );
@@ -1962,15 +1756,8 @@ impl LweApp {
         }
     }
 
-    fn ui_power_media(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+    fn ui_power_media_content(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = self.palette;
-        theme::page_header(
-            ui,
-            p,
-            "Power & Media",
-            "Edits [general], [media] and [updates] in config.toml. Saving reloads the daemon.",
-        );
-
         if self.settings.is_none() {
             theme::card(ui, p, |ui| {
                 ui.label(RichText::new("Loading config…").color(p.muted));
@@ -2210,6 +1997,379 @@ impl LweApp {
         });
     }
 
+    fn ui_settings(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = self.palette;
+        theme::page_header(
+            ui,
+            p,
+            "Settings",
+            "Appearance, library folders, monitors, power rules, media, and updates.",
+        );
+
+        theme::card(ui, p, |ui| {
+            theme::section_title(ui, p, "Appearance");
+            ui.add_space(8.0);
+            theme::setting_row(
+                ui,
+                p,
+                "Dark mode",
+                "Use the dark Fluent theme for this session.",
+                |ui| {
+                    let mut dark = self.dark;
+                    if theme::toggle(ui, p, &mut dark).changed() {
+                        actions.push(Action::ToggleTheme);
+                    }
+                },
+            );
+            theme::divider(ui, p);
+            theme::setting_row(
+                ui,
+                p,
+                "Windows accent",
+                "Use the Windows accent colour for buttons and highlights.",
+                |ui| {
+                    let mut accent = self.use_windows_accent;
+                    if theme::toggle(ui, p, &mut accent).changed() {
+                        actions.push(Action::ToggleAccent);
+                    }
+                },
+            );
+        });
+
+        ui.add_space(10.0);
+        theme::card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                theme::section_title(ui, p, "Library folders");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::primary_button(ui, p, "Add folder…").clicked() {
+                        actions.push(Action::PickFolder);
+                    }
+                    if theme::secondary_button(ui, p, "Scan").clicked() {
+                        actions.push(Action::Rescan);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            match &self.library {
+                Some(library) if !library.folders.is_empty() => {
+                    for folder in &library.folders {
+                        ui.horizontal(|ui| {
+                            if folder.exists {
+                                theme::badge(ui, "ok", p.success);
+                            } else {
+                                theme::badge(ui, "missing", p.danger);
+                            }
+                            ui.label(RichText::new(&folder.path).size(13.0).color(p.text));
+                            if let Some(files) = folder.files {
+                                ui.label(
+                                    RichText::new(format!("{files} files"))
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::secondary_button(ui, p, "Remove").clicked() {
+                                    actions.push(Action::Send(
+                                        CallKind::Action,
+                                        IpcCommand::LibraryRemove {
+                                            path: folder.path.clone(),
+                                        },
+                                    ));
+                                }
+                            });
+                        });
+                    }
+                }
+                Some(_) => {
+                    ui.label(RichText::new("No library folders yet.").color(p.muted));
+                }
+                None => {
+                    ui.label(RichText::new("Waiting for the daemon…").color(p.muted));
+                }
+            }
+            if let Some(library) = &self.library {
+                if let Some(total) = library.total {
+                    ui.label(
+                        RichText::new(format!("Daemon counted {total} supported files."))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                }
+                for error in &library.errors {
+                    ui.colored_label(p.danger, error);
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        theme::section_title(ui, p, "Monitors");
+        ui.add_space(6.0);
+        self.ui_monitors_content(ui, actions);
+
+        ui.add_space(10.0);
+        theme::section_title(ui, p, "Power & Media");
+        ui.add_space(6.0);
+        self.ui_power_media_content(ui, actions);
+    }
+
+    /// Right-hand inspector that slides in only while a wallpaper is selected.
+    fn ui_selected_panel(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let p = self.palette;
+        let t = ctx.animate_bool_with_time_and_easing(
+            egui::Id::new("selection_panel_open"),
+            self.selection.is_some(),
+            0.22,
+            theme::ease_out,
+        );
+        if t <= 0.01 {
+            return;
+        }
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        let width = egui::lerp(0.0..=320.0, t);
+        egui::SidePanel::right("selection_panel")
+            .resizable(false)
+            .exact_width(width)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card_bg)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.multiply_opacity(t);
+                ScrollArea::vertical()
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| self.ui_selected_panel_contents(ui, actions));
+            });
+    }
+
+    fn ui_selected_panel_contents(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let p = self.palette;
+        ui.horizontal(|ui| {
+            theme::section_title(ui, p, "Wallpaper");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::secondary_button(ui, p, "Close").clicked() {
+                    actions.push(Action::CloseSelection);
+                }
+            });
+        });
+        ui.add_space(6.0);
+
+        let Some(path) = self.selected_library_path() else {
+            ui.label(RichText::new("Select a wallpaper from the library.").color(p.muted));
+            return;
+        };
+        let item = self.items.iter().find(|item| item.path == path);
+        let name = item
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| file_name(&path));
+        let kind_text = match item.map(|item| (item.kind, item.resolution)) {
+            Some((MediaKind::Video, Some((width, height)))) => format!("VIDEO {width}x{height}"),
+            Some((kind, _)) => kind.label().to_owned(),
+            None => String::new(),
+        };
+        let is_video = item.is_some_and(|item| item.kind == MediaKind::Video);
+
+        ui.label(
+            RichText::new(&name)
+                .font(theme::semibold(14.0))
+                .color(p.text),
+        );
+        if !kind_text.is_empty() {
+            ui.label(RichText::new(kind_text).size(11.0).color(p.muted));
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(path.display().to_string())
+                .monospace()
+                .size(11.0)
+                .color(p.muted),
+        );
+        ui.add_space(10.0);
+        if theme::primary_button(ui, p, "Apply…").clicked() {
+            self.apply_dialog = true;
+        }
+        ui.add_space(10.0);
+        theme::divider(ui, p);
+
+        theme::section_title(ui, p, "Compress & resize");
+        ui.add_space(4.0);
+        if is_video {
+            ui.label(
+                RichText::new(
+                    "Any resolution. The output is center-cropped to fill the frame, so there are no black bars.",
+                )
+                .size(11.0)
+                .color(p.muted),
+            );
+            ui.add_space(6.0);
+            let old_width = self.compress_width;
+            let old_height = self.compress_height;
+            let mut width_changed = false;
+            let mut height_changed = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Width").size(12.0).color(p.muted));
+                width_changed = ui
+                    .add(
+                        egui::DragValue::new(&mut self.compress_width)
+                            .range(2..=7680)
+                            .speed(1.0)
+                            .suffix(" px"),
+                    )
+                    .changed();
+                ui.label(RichText::new("Height").size(12.0).color(p.muted));
+                height_changed = ui
+                    .add(
+                        egui::DragValue::new(&mut self.compress_height)
+                            .range(2..=7680)
+                            .speed(1.0)
+                            .suffix(" px"),
+                    )
+                    .changed();
+            });
+            if self.compress_maintain_aspect && old_width > 0 && old_height > 0 {
+                if width_changed {
+                    let scaled = (u64::from(self.compress_width) * u64::from(old_height)
+                        + u64::from(old_width) / 2)
+                        / u64::from(old_width);
+                    self.compress_height = even_dimension(scaled.min(u64::from(u32::MAX)) as u32);
+                } else if height_changed {
+                    let scaled = (u64::from(self.compress_height) * u64::from(old_width)
+                        + u64::from(old_height) / 2)
+                        / u64::from(old_height);
+                    self.compress_width = even_dimension(scaled.min(u64::from(u32::MAX)) as u32);
+                }
+            }
+            ui.checkbox(
+                &mut self.compress_maintain_aspect,
+                RichText::new("Maintain aspect ratio")
+                    .size(12.0)
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            let compress_busy = self.compress_handle.is_some();
+            let width = even_dimension(self.compress_width);
+            let height = even_dimension(self.compress_height);
+            ui.add_enabled_ui(!compress_busy, |ui| {
+                if theme::secondary_button(ui, p, "Compress & resize").clicked() {
+                    actions.push(Action::CompressVideo {
+                        path: path.clone(),
+                        width,
+                        height,
+                    });
+                }
+            });
+        } else {
+            ui.label(
+                RichText::new("Select a video to compress it.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        }
+        if let Some(label) = &self.compress_label {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!("Compressing {label}..."))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+            });
+        }
+        ui.add_space(10.0);
+        theme::divider(ui, p);
+        theme::section_title(ui, p, "Actions");
+        ui.add_space(6.0);
+        if theme::secondary_button(ui, p, "Clear all wallpapers").clicked() {
+            actions.push(Action::Clear {
+                monitor: None,
+                all: true,
+            });
+        }
+        ui.add_space(4.0);
+        if theme::secondary_button_colored(ui, p, "Delete file…", p.danger).clicked() {
+            actions.push(Action::RequestDelete { path });
+        }
+    }
+
+    /// Popup with the fit mode and target monitor, opened from the Apply button.
+    fn ui_apply_modal(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        if !self.apply_dialog {
+            return;
+        }
+        let p = self.palette;
+        let monitors: Vec<(String, String)> = self
+            .monitors
+            .iter()
+            .map(|monitor| {
+                (
+                    monitor.id.as_str().to_owned(),
+                    format!(
+                        "{} ({}x{})",
+                        monitor.name, monitor.size_px.0, monitor.size_px.1
+                    ),
+                )
+            })
+            .collect();
+        let target_text = match &self.selected_monitor {
+            Some(id) => self.monitor_label(id),
+            None => "All monitors".to_owned(),
+        };
+        let selection_name = self
+            .selected_library_path()
+            .map(|path| file_name(&path))
+            .unwrap_or_else(|| "Selected wallpaper".to_owned());
+        let mut apply = false;
+        let modal = egui::Modal::new(egui::Id::new("apply_wallpaper_modal")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.label(
+                RichText::new("Apply wallpaper")
+                    .font(theme::semibold(20.0))
+                    .color(p.text),
+            );
+            ui.label(RichText::new(selection_name).size(12.0).color(p.muted));
+            ui.add_space(10.0);
+            ui.label(RichText::new("Fit").size(12.0).color(p.muted));
+            egui::ComboBox::from_id_salt("apply_fit")
+                .width(ui.available_width())
+                .selected_text(self.fit.as_str())
+                .show_ui(ui, |ui| {
+                    for fit in [Fit::Cover, Fit::Contain, Fit::Stretch, Fit::Center] {
+                        ui.selectable_value(&mut self.fit, fit, fit.as_str());
+                    }
+                });
+            ui.add_space(8.0);
+            ui.label(RichText::new("Target monitor").size(12.0).color(p.muted));
+            egui::ComboBox::from_id_salt("apply_target")
+                .width(ui.available_width())
+                .selected_text(target_text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.selected_monitor, None, "All monitors");
+                    for (id, label) in &monitors {
+                        ui.selectable_value(&mut self.selected_monitor, Some(id.clone()), label);
+                    }
+                });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, p, "Apply").clicked() {
+                    apply = true;
+                }
+                if theme::secondary_button(ui, p, "Cancel").clicked() {
+                    actions.push(Action::CloseApplyDialog);
+                }
+            });
+        });
+        if apply {
+            let monitor = self.selected_monitor.clone();
+            actions.push(Action::ApplySelection { monitor });
+        }
+        if modal.should_close() {
+            actions.push(Action::CloseApplyDialog);
+        }
+    }
+
     fn ui_status(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = self.palette;
         theme::page_header(ui, p, "Status", "Live view of the running lwed daemon.");
@@ -2412,8 +2572,10 @@ impl App for LweApp {
 
         // While hidden in the tray only the timers above need to run.
         if !self.hidden {
+            self.prepare_compress_defaults();
             let p = self.palette;
             self.ui_sidebar(ctx, &mut actions);
+            self.ui_selected_panel(ctx, &mut actions);
             self.ui_bottom_bar(ctx);
             let tab = self.tab;
             // Fade and slide the page in after switching tabs.
@@ -2434,15 +2596,10 @@ impl App for LweApp {
                     ui.add_space((1.0 - page_t) * 12.0);
                     match tab {
                         Tab::Library => self.ui_library(ui, &mut actions),
-                        Tab::Monitors => {
+                        Tab::Settings => {
                             ScrollArea::vertical()
                                 .auto_shrink([false; 2])
-                                .show(ui, |ui| self.ui_monitors(ui, &mut actions));
-                        }
-                        Tab::PowerMedia => {
-                            ScrollArea::vertical()
-                                .auto_shrink([false; 2])
-                                .show(ui, |ui| self.ui_power_media(ui, &mut actions));
+                                .show(ui, |ui| self.ui_settings(ui, &mut actions));
                         }
                         Tab::Status => {
                             ScrollArea::vertical()
@@ -2451,6 +2608,7 @@ impl App for LweApp {
                         }
                     }
                 });
+            self.ui_apply_modal(ctx, &mut actions);
             self.ui_delete_modal(ctx, &mut actions);
         }
 
@@ -2548,6 +2706,11 @@ fn app_icon() -> Result<(Vec<u8>, u32, u32), String> {
     );
     let rgba = resized.to_rgba8();
     Ok((rgba.into_raw(), ICON_SIZE, ICON_SIZE))
+}
+
+/// Round a dimension to an even number of at least 2 pixels (H.264 needs it).
+fn even_dimension(value: u32) -> u32 {
+    (value & !1).max(2)
 }
 
 /// Scale `size` down (never up) so it fits inside `bound`, keeping aspect.

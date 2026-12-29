@@ -171,9 +171,10 @@ CI runs on Windows (`.github/workflows/ci.yml`): format, clippy with
 `-D warnings`, tests, and build. Linux CI is deferred until the X11/Wayland
 backends land. GPU-dependent tests must be skippable via
 `LWE_SKIP_GPU_TESTS=1` and must have a software fallback (lavapipe/Vulkan) where
-feasible. Pushing a `v*` tag runs `.github/workflows/windows-installer.yml`,
-which builds the portable ZIP and setup EXE and publishes them to the GitHub
-release for that tag.
+feasible. After the tests pass on a push to `main`, the same workflow bumps the
+patch number from the latest `vX.Y.Z` tag, builds the portable ZIP and setup
+EXE, and publishes them to a new GitHub release for that tag. Pushing a `v*`
+tag manually builds and publishes that tag instead.
 
 **Toolchain notes**
 

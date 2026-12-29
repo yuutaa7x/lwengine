@@ -23,10 +23,14 @@ All entries here are under `Unreleased` until they land on `main`.
 
 - CI now runs on Windows only; Linux CI is deferred until the X11/Wayland
   backends land. Fixed the rustfmt and clippy issues that failed CI.
-- Pushing a `v*` tag now builds the portable ZIP, setup EXE, and
-  `SHA256SUMS.txt` in `.github/workflows/windows-installer.yml` and publishes
-  them directly to the GitHub release for that tag. The release build uses the
-  vendored `ffmpeg-sys-next` patch for clang 21+ AVX-512 headers.
+- The Windows installer workflow is merged into `.github/workflows/ci.yml`.
+  After the format/clippy/test/build job passes on a push to `main`, the
+  `package-windows` job bumps the patch number from the latest `vX.Y.Z` tag
+  (for example `v0.9.56` -> `v0.9.57`), builds the portable ZIP, setup EXE, and
+  `SHA256SUMS.txt`, and publishes them to a new GitHub release for that tag,
+  so the GUI update check can find it. Pushing a `v*` tag manually builds and
+  publishes that tag. The release build uses the vendored `ffmpeg-sys-next`
+  patch for clang 21+ AVX-512 headers.
 
 ### Library dedupe, monitor resize, and opt-in updates
 

@@ -198,9 +198,11 @@
 - **Update opt-in:** dengan `[updates] enabled = false` tidak ada request
   jaringan saat GUI dibuka. Tombol **Check now** di Power & Media menampilkan
   rilis terbaru; **Download & install** memverifikasi `SHA256SUMS.txt` lalu
-  menjalankan installer silent. Cek juga build tag `v*` menghasilkan nama
-  artifact `LWEngine-<versi-tag>-windows-x64-*` dan `lwe-gui` menampilkan
-  versi tag yang sama.
+  menjalankan installer silent. Cek juga push ke `main` setelah CI lulus
+  otomatis membuat tag patch berikutnya (mis. `v0.9.57`) dan publish release
+  berisi `LWEngine-<versi-tag>-windows-x64-setup.exe` + `SHA256SUMS.txt`;
+  push tag `v*` manual memakai tag itu apa adanya. `lwe-gui` menampilkan versi
+  tag yang sama.
 
 ## Library watcher (2026-12-15)
 
